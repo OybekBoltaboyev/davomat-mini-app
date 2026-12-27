@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="uz" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="description" content="Davomat Nazorati v2 — Telegram Mini App: Supabase RBAC, selfi va GPS geofencing bilan keldi-ketdi nazorati.">
+  <meta name="theme-color" content="#FFFFFF">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Davomat Nazorati v2 — Selfi, GPS va RBAC</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Yuqori panel -->
+    <header class="app-header">
+      <div class="header-top">
+        <div class="brand-group">
+          <img src="./icon.svg" alt="" class="brand-icon" width="34" height="34">
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1 class="app-title">Davomat Nazorati</h1>
+              <span class="badge badge-neutral badge-xs" id="headerRoleBadge">v2</span>
+            </div>
+            <p class="app-subtitle" id="headerSubtitle">Yuklanmoqda...</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span class="server-clock-pill" id="serverClockPill" title="Server vaqti">—:—</span>
+          <button type="button" class="icon-btn" id="adminSelfCheckBtn" aria-label="O'z davomatim" title="O'z davomatim (Selfi)" hidden>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+              <circle cx="12" cy="13" r="4"></circle>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Temani almashtirish" title="Tema: Avto / Yorug' / Qorong'i">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" id="themeIcon">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="quickCopyBtn" aria-label="Kunlik xulosani nusxalash" title="Kunlik xulosani nusxalash" hidden>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Demo rejim paneli (faqat Supabase ulanmagan bo'lsa ko'rinadi) -->
+      <div class="demo-banner" id="demoBanner" hidden>
+        <div class="demo-banner-top">
+          <span class="demo-pill">DEMO</span>
+          <span class="demo-text">Sinov rejimi (Supabase yo'q)</span>
+          <button type="button" class="text-btn text-btn-xs" id="demoSetupInfoBtn">Ulash qo'llanmasi</button>
+        </div>
+        <div class="demo-switcher">
+          <button type="button" class="demo-role-btn" id="demoRoleEmployeeBtn">Xodim (Azizbek)</button>
+          <button type="button" class="demo-role-btn" id="demoRoleAdminBtn">Admin (Otabek)</button>
+        </div>
+      </div>
+
+      <!-- Admin uchun doim ko'rinadigan ish vaqti parametrlari -->
+      <div class="schedule-bar" id="adminScheduleBar" role="region" aria-label="Ish vaqti parametrlari" hidden>
+        <div class="schedule-field">
+          <label for="workStartInput" class="schedule-label">Boshlanish</label>
+          <input type="time" id="workStartInput" class="schedule-input" value="08:45">
+        </div>
+        <span class="schedule-divider" aria-hidden="true">→</span>
+        <div class="schedule-field">
+          <label for="workEndInput" class="schedule-label">Tugash</label>
+          <input type="time" id="workEndInput" class="schedule-input" value="18:30">
+        </div>
+        <button type="button" class="schedule-reset-btn" id="saveScheduleBtn" title="Ish vaqtini saqlash">
+          Saqlash
+        </button>
+      </div>
+    </header>
+
+    <!-- Asosiy kontent -->
+    <main class="app-main">
+      <!-- 0. AVTORIZATSIYA / KUTISH EKRANI -->
+      <section class="auth-gate" id="authGateSection">
+        <div class="card section-card auth-card" id="authLoadingCard">
+          <div class="spinner" aria-hidden="true"></div>
+          <h2 class="auth-title">Tizimga ulanmoqda...</h2>
+          <p class="field-hint">Telegram ma'lumotlari va server vaqti tekshirilmoqda.</p>
+        </div>
+
+        <div class="card section-card auth-card" id="authOpenTgCard" hidden>
+          <div class="auth-icon-box">TG</div>
+          <h2 class="auth-title">Telegram orqali kiring</h2>
+          <p class="field-hint">Xavfsizlik va shaxsiy davomat uchun ilovani Telegram bot ichidagi <strong>Menu Button</strong> yoki <strong>Open</strong> tugmasi orqali oching.</p>
+        </div>
+
+        <div class="card section-card auth-card" id="authPendingCard" hidden>
+          <div class="auth-icon-box is-amber">!</div>
+          <h2 class="auth-title">Tasdiqlash kutilmoqda</h2>
+          <p class="field-hint">Sizning Telegram profilingiz tizimda hali xodimga biriktirilmagan. Quyidagi ID raqamni administratorga yuboring:</p>
+          <div class="pending-id-box">
+            <div>
+              <div class="pending-id-label">Telegram ID</div>
+              <div class="pending-id-value" id="pendingTgIdText">—</div>
+              <div class="field-hint" id="pendingUsernameText"></div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="copyPendingTgIdBtn">Nusxalash</button>
+          </div>
+          <button type="button" class="btn btn-primary btn-block mt-sm" id="refreshAuthBtn">Holatni yangilash</button>
+        </div>
+
+        <div class="card section-card auth-card" id="authErrorCard" hidden>
+          <div class="auth-icon-box is-red">×</div>
+          <h2 class="auth-title">Ulanishda xatolik</h2>
+          <p class="field-hint" id="authErrorText">Supabase server bilan bog'lanib bo'lmadi.</p>
+          <button type="button" class="btn btn-primary btn-block mt-sm" id="retryAuthBtn">Qayta urinish</button>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- 1. XODIM (EMPLOYEE) WORKSPACE                                    -->
+      <!-- ================================================================ -->
+      <div id="employeeWorkspace" hidden>
+        <!-- Admin o'z selfisini yuborish uchun kirganda qaytish tugmasi -->
+        <div class="back-banner" id="empBackBanner" hidden>
+          <span>Siz administrator sifatida o'z davomatingizni kiritmoqdasiz.</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="empBackToAdminBtn">Admin panelga</button>
+        </div>
+
+        <!-- 1A. Bugungi holat & Selfi -->
+        <section class="tab-panel is-active" id="empPanelToday" aria-label="Bugungi davomat">
+          <div class="card section-card profile-hero">
+            <div class="profile-hero-top">
+              <div class="avatar-circle" id="empAvatarInitials">AZ</div>
+              <div class="profile-info">
+                <div class="profile-name" id="empProfileName">Azizbek</div>
+                <div class="profile-meta" id="empProfileHandle">@azizbek</div>
+              </div>
+              <span class="badge badge-blue" id="empRoleChip">Xodim</span>
+            </div>
+
+            <div class="hero-metrics">
+              <div class="hero-metric">
+                <span class="hero-metric-label">Sana</span>
+                <strong id="empTodayDateLabel">—</strong>
+              </div>
+              <div class="hero-metric">
+                <span class="hero-metric-label">Server vaqti</span>
+                <strong class="tabular" id="empServerTimeLabel">—:—</strong>
+              </div>
+              <div class="hero-metric">
+                <span class="hero-metric-label">Ish vaqti</span>
+                <strong class="tabular" id="empScheduleLabel">08:45–18:30</strong>
+              </div>
+              <div class="hero-metric">
+                <span class="hero-metric-label">GPS radius</span>
+                <strong class="tabular" id="empRadiusLabel">100 m</strong>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bitta bosish bilan Selfi + GPS -->
+          <div class="card section-card">
+            <h2 class="section-title mb-xs">Selfi bilan qayd etish</h2>
+            <p class="field-hint mb-sm">Kamera ochiladi, rasm avtomatik siqiladi (~50–100 KB), GPS koordinata va <strong>server vaqti</strong> qayd etiladi.</p>
+
+            <div class="selfie-cta-grid">
+              <label class="selfie-cta is-checkin" id="empCheckInBtn" for="empCheckInInput">
+                <input type="file" id="empCheckInInput" accept="image/*" capture="user" hidden>
+                <span class="selfie-cta-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                </span>
+                <span class="selfie-cta-title">Keldim (Selfi)</span>
+                <span class="selfie-cta-sub" id="empCheckInSub">Ishga kelishni belgilash</span>
+              </label>
+
+              <label class="selfie-cta is-checkout" id="empCheckOutBtn" for="empCheckOutInput">
+                <input type="file" id="empCheckOutInput" accept="image/*" capture="user" hidden>
+                <span class="selfie-cta-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                </span>
+                <span class="selfie-cta-title">Ketdim (Selfi)</span>
+                <span class="selfie-cta-sub" id="empCheckOutSub">Ishdan ketishni belgilash</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Bugungi natija -->
+          <div class="card section-card" id="empTodayStatusCard"></div>
+        </section>
+
+        <!-- 1B. Shaxsiy tarix -->
+        <section class="tab-panel" id="empPanelHistory" aria-label="Shaxsiy tarix">
+          <div class="card section-card">
+            <div class="section-head">
+              <h2 class="section-title">Mening tarixim</h2>
+              <button type="button" class="text-btn" id="empRefreshHistoryBtn">Yangilash</button>
+            </div>
+            <div class="preset-row" id="empHistoryPresets">
+              <button type="button" class="chip-action is-active" data-emp-range="month">Shu oy</button>
+              <button type="button" class="chip-action" data-emp-range="week">7 kun</button>
+              <button type="button" class="chip-action" data-emp-range="all">Barchasi</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="empHistoryKpiGrid"></div>
+          <div class="log-list" id="empHistoryList"></div>
+        </section>
+      </div>
+
+      <!-- ================================================================ -->
+      <!-- 2. ADMINISTRATOR (NAZORATCHI) WORKSPACE                          -->
+      <!-- ================================================================ -->
+      <div id="adminWorkspace" hidden>
+        <!-- 2A. Kunlik Nazorat -->
+        <section class="tab-panel is-active" id="panelDaily" aria-label="Kunlik nazorat">
+          <div class="card date-card">
+            <div class="date-stepper">
+              <button type="button" class="step-btn" id="prevDateBtn" aria-label="Oldingi kun">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+              </button>
+              <div class="date-center">
+                <input type="date" id="dailyDateInput" class="date-input" aria-label="Sana">
+                <span class="date-human" id="dailyDateLabel">Bugun</span>
+              </div>
+              <button type="button" class="step-btn" id="nextDateBtn" aria-label="Keyingi kun">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+              </button>
+              <button type="button" class="pill-btn" id="todayBtn">Bugun</button>
+            </div>
+
+            <div class="daily-toolbar-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="dailyCopySummaryBtn">Kunlik xulosa</button>
+              <button type="button" class="btn btn-soft btn-sm" id="refreshAdminBtn">Yangilash</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="dailyMarkAbsentBtn">Qolganlar → Sababsiz</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="dailyOverviewGrid"></div>
+
+          <div class="filter-chip-scroll" id="dailyFilterChips" role="tablist" aria-label="Xodimlarni saralash">
+            <button type="button" class="chip-action is-active" data-daily-filter="all">Barchasi</button>
+            <button type="button" class="chip-action" data-daily-filter="present">Keldi</button>
+            <button type="button" class="chip-action" data-daily-filter="late">Kech qoldi</button>
+            <button type="button" class="chip-action" data-daily-filter="absent">Kelmadi</button>
+            <button type="button" class="chip-action" data-daily-filter="pending">Selfi kutilmoqda</button>
+            <button type="button" class="chip-action" data-daily-filter="outside">Radiusdan tashqarida</button>
+          </div>
+
+          <div class="admin-daily-list" id="adminDailyList"></div>
+        </section>
+
+        <!-- 2B. Umumiy Hisobot -->
+        <section class="tab-panel" id="panelReport" aria-label="Umumiy hisobot">
+          <div class="card section-card">
+            <div class="section-head">
+              <h2 class="section-title">Oylik hisobot</h2>
+              <div class="view-toggle" role="group" aria-label="Ko'rinish">
+                <button type="button" class="view-btn is-active" id="reportCardViewBtn">Karta</button>
+                <button type="button" class="view-btn" id="reportTableViewBtn">Jadval</button>
+              </div>
+            </div>
+
+            <div class="preset-row" id="reportRangePresets">
+              <button type="button" class="chip-action" data-range="today">Bugun</button>
+              <button type="button" class="chip-action" data-range="week">7 kun</button>
+              <button type="button" class="chip-action is-active" data-range="month">Shu oy</button>
+              <button type="button" class="chip-action" data-range="all">Barchasi</button>
+            </div>
+
+            <div class="filter-grid">
+              <div class="field-block-compact">
+                <label for="reportFromInput" class="field-label">Dan</label>
+                <input type="date" id="reportFromInput" class="form-input">
+              </div>
+              <div class="field-block-compact">
+                <label for="reportToInput" class="field-label">Gacha</label>
+                <input type="date" id="reportToInput" class="form-input">
+              </div>
+              <div class="field-block-compact filter-span-2">
+                <label for="reportEmployeeFilter" class="field-label">Xodim</label>
+                <select id="reportEmployeeFilter" class="form-select"></select>
+              </div>
+            </div>
+
+            <label class="toggle-row" for="reportUnpaidOnly">
+              <input type="checkbox" id="reportUnpaidOnly">
+              <span class="toggle-switch" aria-hidden="true"></span>
+              <span class="toggle-text">Faqat o'talmagan jazolar</span>
+            </label>
+
+            <div class="action-row-2 mt-sm">
+              <button type="button" class="btn btn-secondary" id="copyReportSummaryBtn">Xulosani nusxalash</button>
+              <button type="button" class="btn btn-secondary" id="exportReportCsvBtn">Hisobot CSV</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="reportKpiGrid"></div>
+
+          <div id="reportCardsContainer" class="report-cards"></div>
+          <div id="reportTableContainer" class="card table-card" hidden>
+            <div class="table-scroll">
+              <table class="data-table" id="reportTable">
+                <thead>
+                  <tr>
+                    <th>Xodim</th>
+                    <th>Vaqtida keldi</th>
+                    <th>Kech qoldi (kun)</th>
+                    <th>Jami kech (daq)</th>
+                    <th>Vaqtida ketdi</th>
+                    <th>Erta ketdi (kun)</th>
+                    <th>Jami erta (daq)</th>
+                    <th>Ruxsatli</th>
+                    <th>Dam olish</th>
+                    <th>Sababsiz</th>
+                    <th>Radiusdan tashqari</th>
+                    <th>Jarima/Qarz</th>
+                    <th>O'talgan</th>
+                    <th>O'talmagan</th>
+                  </tr>
+                </thead>
+                <tbody id="reportTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2C. Tarix / Jurnal -->
+        <section class="tab-panel" id="panelLog" aria-label="Tarix va jurnal">
+          <div class="card section-card">
+            <div class="section-head">
+              <h2 class="section-title">Tarix / Jurnal</h2>
+              <button type="button" class="btn btn-soft btn-sm" id="exportLogCsvBtn">CSV yuklab olish</button>
+            </div>
+
+            <div class="filter-grid">
+              <div class="field-block-compact">
+                <label for="logFromInput" class="field-label">Dan</label>
+                <input type="date" id="logFromInput" class="form-input">
+              </div>
+              <div class="field-block-compact">
+                <label for="logToInput" class="field-label">Gacha</label>
+                <input type="date" id="logToInput" class="form-input">
+              </div>
+              <div class="field-block-compact">
+                <label for="logEmployeeFilter" class="field-label">Xodim</label>
+                <select id="logEmployeeFilter" class="form-select"></select>
+              </div>
+              <div class="field-block-compact">
+                <label for="logStatusFilter" class="field-label">Holat</label>
+                <select id="logStatusFilter" class="form-select">
+                  <option value="all">Barchasi</option>
+                  <option value="Ishda">Ishda</option>
+                  <option value="Ruxsatli">Ruxsatli</option>
+                  <option value="Dam olish">Dam olish</option>
+                  <option value="Sababsiz kelmadi">Sababsiz kelmadi</option>
+                </select>
+              </div>
+              <div class="field-block-compact filter-span-2">
+                <label for="logVerifyFilter" class="field-label">Selfi tasdiq holati</label>
+                <select id="logVerifyFilter" class="form-select">
+                  <option value="all">Barchasi</option>
+                  <option value="pending">Tekshirilmoqda</option>
+                  <option value="approved">Tasdiqlangan</option>
+                  <option value="rejected">Rad etilgan</option>
+                  <option value="admin_entry">Admin kiritgan</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-block-compact mt-sm">
+              <input type="search" id="logSearchInput" class="form-input" placeholder="Izoh, sabab yoki qo'shimcha qayd bo'yicha qidirish...">
+            </div>
+
+            <label class="toggle-row mt-sm" for="logUnpaidOnly">
+              <input type="checkbox" id="logUnpaidOnly">
+              <span class="toggle-switch" aria-hidden="true"></span>
+              <span class="toggle-text">Faqat o'talmagan jazolar</span>
+            </label>
+
+            <label class="toggle-row" for="logOutsideOnly">
+              <input type="checkbox" id="logOutsideOnly">
+              <span class="toggle-switch" aria-hidden="true"></span>
+              <span class="toggle-text">Faqat radiusdan tashqarida</span>
+            </label>
+          </div>
+
+          <div class="log-meta-bar">
+            <span id="logCountLabel">0 ta yozuv</span>
+            <button type="button" class="text-btn" id="clearLogFiltersBtn">Filtrni tozalash</button>
+          </div>
+
+          <div id="logListContainer" class="log-list"></div>
+        </section>
+
+        <!-- 2D. Jamoa & Sozlamalar -->
+        <section class="tab-panel" id="panelTeam" aria-label="Jamoa va sozlamalar">
+          <!-- Tasdiqlash kutilayotgan yangi Telegram foydalanuvchilari -->
+          <div class="card section-card" id="pendingUsersCard" hidden>
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Bog'lanish kutilmoqda</h2>
+                <p class="field-hint">Botdan kirgan, lekin hali xodimga bog'lanmagan Telegram hisoblar.</p>
+              </div>
+              <span class="badge badge-amber" id="pendingUsersCount">0</span>
+            </div>
+            <div class="team-list" id="pendingUsersList"></div>
+          </div>
+
+          <!-- Jamoa a'zolari va RBAC -->
+          <div class="card section-card">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Jamoa va rollar</h2>
+                <p class="field-hint">Telegram ID bog'lang va <strong>Admin</strong> yoki <strong>Xodim</strong> rolini belgilang.</p>
+              </div>
+              <span class="badge badge-neutral" id="teamCountBadge">13 ta</span>
+            </div>
+
+            <button type="button" class="btn btn-primary btn-block mb-sm" id="addEmployeeBtn">+ Yangi xodim qo'shish</button>
+            <div class="team-list" id="teamListContainer"></div>
+          </div>
+
+          <!-- Geofencing / GPS Sozlamalari -->
+          <form class="card section-card" id="geofenceForm">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Geofencing (GPS) manzili</h2>
+                <p class="field-hint">Ishxonaning markaziy koordinatalari va ruxsat etilgan radius.</p>
+              </div>
+            </div>
+
+            <div class="field-block">
+              <label for="officeNameInput" class="field-label">Ishxona nomi</label>
+              <input type="text" id="officeNameInput" class="form-input" placeholder="Asosiy ishxona" maxlength="80">
+            </div>
+
+            <div class="filter-grid">
+              <div class="field-block-compact">
+                <label for="officeLatInput" class="field-label">Latitude (kenglik)</label>
+                <input type="number" step="any" id="officeLatInput" class="form-input tabular" required>
+              </div>
+              <div class="field-block-compact">
+                <label for="officeLngInput" class="field-label">Longitude (uzunlik)</label>
+                <input type="number" step="any" id="officeLngInput" class="form-input tabular" required>
+              </div>
+            </div>
+
+            <div class="field-block mt-sm">
+              <label for="geofenceRadiusInput" class="field-label">Ruxsat etilgan radius (metr)</label>
+              <input type="number" min="10" max="50000" step="10" id="geofenceRadiusInput" class="form-input tabular" value="100" required>
+            </div>
+
+            <label class="toggle-row" for="requireGpsToggle">
+              <input type="checkbox" id="requireGpsToggle">
+              <span class="toggle-switch" aria-hidden="true"></span>
+              <span class="toggle-text">Selfi bilan GPS majburiy bo'lsin</span>
+            </label>
+
+            <div class="action-row-2 mt-sm">
+              <button type="button" class="btn btn-soft" id="getMyLocationBtn">Joylashuvimni olish</button>
+              <a class="btn btn-secondary link-btn" id="previewOfficeMapLink" href="https://www.google.com/maps?q=41.311081,69.240562" target="_blank" rel="noopener noreferrer">Xaritada ko'rish</a>
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-block mt-sm" id="saveGeofenceBtn">GPS sozlamalarini saqlash</button>
+          </form>
+
+          <!-- Ko'rinish va Eksport -->
+          <div class="card section-card">
+            <h2 class="section-title mb-sm">Ko'rinish va ma'lumotlar</h2>
+            <div class="field-block">
+              <label class="field-label">Mavzu (tema)</label>
+              <div class="seg-grid seg-3" id="themeSelectGroup">
+                <button type="button" class="seg-btn is-active" data-theme-pref="auto">Avto (TG)</button>
+                <button type="button" class="seg-btn" data-theme-pref="light">Yorug'</button>
+                <button type="button" class="seg-btn" data-theme-pref="dark">Qorong'i</button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <p class="field-hint mb-sm" id="storageStatsText">0 ta yozuv.</p>
+            <div class="action-row-2">
+              <button type="button" class="btn btn-secondary" id="exportAllCsvBtn">Jurnal CSV</button>
+              <button type="button" class="btn btn-secondary" id="exportJsonBtn">To'liq JSON</button>
+            </div>
+            <div class="action-row-2 mt-sm">
+              <button type="button" class="btn btn-soft" id="supabaseSetupBtn">Supabase ulash</button>
+              <button type="button" class="btn btn-danger-ghost" id="resetDemoBtn" hidden>Demo tiklash</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Pastki navigatsiya: XODIM -->
+    <nav class="bottom-nav bottom-nav-2" id="employeeBottomNav" aria-label="Xodim bo'limlari" hidden>
+      <button type="button" class="nav-item is-active" data-emp-tab="empPanelToday">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+        <span>Bugun</span>
+      </button>
+      <button type="button" class="nav-item" data-emp-tab="empPanelHistory">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span>Tarixim</span>
+      </button>
+    </nav>
+
+    <!-- Pastki navigatsiya: ADMIN -->
+    <nav class="bottom-nav" id="adminBottomNav" aria-label="Admin bo'limlari" hidden>
+      <button type="button" class="nav-item is-active" data-tab="panelDaily">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        <span>Nazorat</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="panelReport">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="1"/><rect x="12" y="6" width="3" height="11" rx="1"/><rect x="17" y="13" width="3" height="4" rx="1"/></svg>
+        <span>Hisobot</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="panelLog">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg>
+        <span>Jurnal</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="panelTeam">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>Jamoa</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- MODAL 1: Xodim selfi + GPS tasdiqlash va izoh -->
+  <div class="modal-backdrop" id="selfieSubmitModal" hidden>
+    <div class="modal-sheet modal-scroll" role="dialog" aria-modal="true" aria-labelledby="selfieSubmitTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="selfieSubmitTitle">Selfi va GPS tasdiqlash</h2>
+        <button type="button" class="icon-btn" id="closeSelfieSubmitBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="selfie-preview-wrap">
+        <img id="selfiePreviewImg" class="selfie-preview-img" alt="Siqilgan selfi ko'rinishi">
+        <span class="selfie-size-pill" id="selfieMetaBadge">— KB</span>
+      </div>
+
+      <div class="info-strip">
+        <div class="info-strip-row">
+          <span>Server vaqti</span>
+          <div class="inline-badges">
+            <strong class="tabular" id="selfieServerTimeText">—:—</strong>
+            <span class="badge badge-neutral" id="selfieTimeStatusBadge">—</span>
+          </div>
+        </div>
+        <div class="info-strip-row">
+          <span>GPS masofa</span>
+          <div class="inline-badges">
+            <span class="badge badge-neutral" id="selfieGpsBadge">Aniqlanmoqda...</span>
+            <a id="selfieGpsMapLink" class="text-btn text-btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>Xarita</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Faqat Demo rejimda GPS sinash uchun qulay tugmalar -->
+      <div class="demo-gps-bar" id="selfieDemoGpsBar" hidden>
+        <span class="field-hint">Sinov GPS:</span>
+        <button type="button" class="chip-action" id="demoGpsInsideBtn">Ofisda (35 m)</button>
+        <button type="button" class="chip-action" id="demoGpsOutsideBtn">Uzoqda (350 m)</button>
+      </div>
+
+      <div class="field-block mt-sm">
+        <label for="selfieNoteInput" class="field-label" id="selfieNoteLabel">Izoh (ixtiyoriy)</label>
+        <textarea id="selfieNoteInput" class="form-textarea" rows="2" placeholder="Kechikish, erta ketish yoki sababni yozing..."></textarea>
+        <div class="quick-notes" id="selfieQuickNotes">
+          <button type="button" class="chip-action" data-selfie-note="Yo'lda tirbandlik">Tirbandlik</button>
+          <button type="button" class="chip-action" data-selfie-note="Oldindan ruxsat so'raganman">Ruxsat so'raganman</button>
+          <button type="button" class="chip-action" data-selfie-note="Ish yuzasidan tashqarida">Ish yuzasidan</button>
+        </div>
+      </div>
+
+      <div class="action-row-2 mt-sm">
+        <button type="button" class="btn btn-primary" id="confirmSelfieSubmitBtn">Yuborish</button>
+        <button type="button" class="btn btn-secondary" id="cancelSelfieSubmitBtn">Bekor qilish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: Admin selfi ko'rish, GPS xarita, tasdiqlash/rad etish -->
+  <div class="modal-backdrop" id="selfieReviewModal" hidden>
+    <div class="modal-sheet modal-scroll" role="dialog" aria-modal="true" aria-labelledby="reviewModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="reviewModalTitle">Selfi tekshiruvi</h2>
+          <p class="field-hint" id="reviewEmpMeta"></p>
+        </div>
+        <button type="button" class="icon-btn" id="closeSelfieReviewBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="badge-row mb-sm" id="reviewStatusBadges"></div>
+      <div class="review-photos-grid" id="reviewPhotosContainer"></div>
+      <div class="log-note mb-sm" id="reviewNoteBox" hidden></div>
+
+      <div class="field-block">
+        <label for="reviewRejectionInput" class="field-label">Rad etish sababi (rad etilsa majburiy)</label>
+        <input type="text" id="reviewRejectionInput" class="form-input" placeholder="Masalan: yuz ko'rinmayapti, ishxonadan tashqarida">
+      </div>
+
+      <div class="action-row-2 mt-sm">
+        <button type="button" class="btn btn-success" id="reviewApproveBtn">Tasdiqlash</button>
+        <button type="button" class="btn btn-danger-ghost" id="reviewRejectBtn">Rad etish</button>
+      </div>
+      <button type="button" class="btn btn-secondary btn-block mt-sm" id="reviewEditRecordBtn">Jarima / vaqtni tahrirlash</button>
+    </div>
+  </div>
+
+  <!-- MODAL 3: Admin yozuv, ruxsatli/dam olish va jarima/jazo tahrirlash -->
+  <div class="modal-backdrop" id="adminRecordModal" hidden>
+    <div class="modal-sheet modal-scroll" role="dialog" aria-modal="true" aria-labelledby="adminRecordTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="adminRecordTitle">Davomat va jarima</h2>
+        <button type="button" class="icon-btn" id="closeAdminRecordBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <form id="adminRecordForm" novalidate>
+        <input type="hidden" id="admRecUserId">
+        <input type="hidden" id="admRecDate">
+
+        <div class="field-block">
+          <label class="field-label">Davomat holati</label>
+          <div class="status-grid" id="admStatusGrid">
+            <button type="button" class="status-choice" data-adm-status="Ishda"><span class="status-dot dot-green"></span>Ishda</button>
+            <button type="button" class="status-choice" data-adm-status="Ruxsatli"><span class="status-dot dot-blue"></span>Ruxsatli</button>
+            <button type="button" class="status-choice" data-adm-status="Dam olish"><span class="status-dot dot-slate"></span>Dam olish</button>
+            <button type="button" class="status-choice" data-adm-status="Sababsiz kelmadi"><span class="status-dot dot-red"></span>Sababsiz kelmadi</button>
+          </div>
+        </div>
+
+        <div class="time-grid mb-sm" id="admTimeFields">
+          <div class="time-box">
+            <div class="time-box-head">
+              <label for="admArrivalInput" class="field-label">Kelgan</label>
+              <span class="badge badge-neutral badge-xs" id="admArrivalBadge">—</span>
+            </div>
+            <input type="time" id="admArrivalInput" class="form-input time-input">
+          </div>
+          <div class="time-box">
+            <div class="time-box-head">
+              <label for="admDepartureInput" class="field-label">Ketgan</label>
+              <span class="badge badge-neutral badge-xs" id="admDepartureBadge">—</span>
+            </div>
+            <input type="time" id="admDepartureInput" class="form-input time-input">
+          </div>
+        </div>
+
+        <div class="nonwork-note" id="admNonWorkNote" hidden>
+          Ruxsatli / Dam olish / Sababsiz holatda kechikish va erta ketish <strong>0 daq</strong> hisoblanadi.
+        </div>
+
+        <div class="field-block">
+          <label for="admNoteInput" class="field-label">Izoh</label>
+          <textarea id="admNoteInput" class="form-textarea" rows="2" placeholder="Kechikish, ruxsat yoki dam olish sababi..."></textarea>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-block">
+          <label class="field-label">Jarima holati</label>
+          <div class="seg-grid seg-3" id="admPenaltyGroup">
+            <button type="button" class="seg-btn is-active" data-adm-penalty="Yo'q">Yo'q</button>
+            <button type="button" class="seg-btn" data-adm-penalty="Jarimaga tushdi">Jarimaga tushdi</button>
+            <button type="button" class="seg-btn" data-adm-penalty="Qarz">Qarz</button>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label for="admPenaltyReasonInput" class="field-label">Jarima sababi / miqdori</label>
+          <input type="text" id="admPenaltyReasonInput" class="form-input" placeholder="Masalan: 30 000 so'm yoki vazifa">
+        </div>
+
+        <div class="field-block">
+          <label class="field-label">Jazoni o'tagani</label>
+          <div class="seg-grid seg-3" id="admPunishmentGroup">
+            <button type="button" class="seg-btn is-active" data-adm-punishment="Talab etilmaydi">Talab etilmaydi</button>
+            <button type="button" class="seg-btn" data-adm-punishment="O'tamagan">O'tamagan</button>
+            <button type="button" class="seg-btn" data-adm-punishment="O'tadi">O'tadi</button>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label for="admExtraNoteInput" class="field-label">Qo'shimcha qayd</label>
+          <input type="text" id="admExtraNoteInput" class="form-input" placeholder="Bajardi / Bajarolmadi / Ogohlantirildi">
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Saqlash</button>
+        <div class="action-row-2 mt-sm">
+          <button type="button" class="btn btn-secondary" id="cancelAdminRecordBtn">Bekor qilish</button>
+          <button type="button" class="btn btn-danger-ghost" id="admDeleteRecordBtn" hidden>O'chirish</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 4: Xodim qo'shish / tahrirlash + Telegram ID + Rol -->
+  <div class="modal-backdrop" id="editEmpModal" hidden>
+    <div class="modal-sheet modal-scroll" role="dialog" aria-modal="true" aria-labelledby="editEmpModalTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="editEmpModalTitle">Xodimni tahrirlash</h2>
+        <button type="button" class="icon-btn" id="closeEditEmpModalBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <form id="editEmpForm">
+        <input type="hidden" id="editEmpIdInput">
+        <div class="field-block">
+          <label for="editEmpNameInput" class="field-label">To'liq ismi</label>
+          <input type="text" id="editEmpNameInput" class="form-input" maxlength="60" required>
+        </div>
+        <div class="filter-grid">
+          <div class="field-block-compact">
+            <label for="editEmpTgIdInput" class="field-label">Telegram ID (raqam)</label>
+            <input type="number" id="editEmpTgIdInput" class="form-input tabular" placeholder="123456789">
+          </div>
+          <div class="field-block-compact">
+            <label for="editEmpUsernameInput" class="field-label">Username (@siz)</label>
+            <input type="text" id="editEmpUsernameInput" class="form-input" placeholder="azizbek_uz">
+          </div>
+        </div>
+        <div class="field-block mt-sm">
+          <label for="editEmpRoleSelect" class="field-label">Rol (huquq)</label>
+          <select id="editEmpRoleSelect" class="form-select">
+            <option value="employee">Xodim (faqat o'zini ko'radi va selfi yuboradi)</option>
+            <option value="admin">Admin / Nazoratchi (barchasini boshqaradi)</option>
+          </select>
+        </div>
+        <label class="toggle-row" for="editEmpApprovedToggle">
+          <input type="checkbox" id="editEmpApprovedToggle" checked>
+          <span class="toggle-switch" aria-hidden="true"></span>
+          <span class="toggle-text">Tizimga kirishi tasdiqlangan</span>
+        </label>
+        <label class="toggle-row" for="editEmpActiveToggle">
+          <input type="checkbox" id="editEmpActiveToggle" checked>
+          <span class="toggle-switch" aria-hidden="true"></span>
+          <span class="toggle-text">Faol xodim (arxivda emas)</span>
+        </label>
+
+        <div class="action-row-2 mt-sm">
+          <button type="submit" class="btn btn-primary">Saqlash</button>
+          <button type="button" class="btn btn-secondary" id="cancelEditEmpBtn">Bekor qilish</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 5: Kutilayotgan Telegram hisobni xodimga bog'lash -->
+  <div class="modal-backdrop" id="linkPendingModal" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="linkPendingTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="linkPendingTitle">Telegram hisobni bog'lash</h2>
+        <button type="button" class="icon-btn" id="closeLinkPendingBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <p class="field-hint mb-sm" id="linkPendingText"></p>
+      <div class="field-block">
+        <label for="linkPendingSelect" class="field-label">Mavjud xodimni tanlang</label>
+        <select id="linkPendingSelect" class="form-select"></select>
+      </div>
+      <button type="button" class="btn btn-primary btn-block" id="linkPendingConfirmBtn">Tanlangan xodimga bog'lash</button>
+      <div class="action-row-2 mt-sm">
+        <button type="button" class="btn btn-soft" id="linkPendingApproveNewBtn">Yangi xodim sifatida</button>
+        <button type="button" class="btn btn-secondary" id="cancelLinkPendingBtn">Bekor qilish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 6: Supabase ulash qo'llanmasi -->
+  <div class="modal-backdrop" id="setupInfoModal" hidden>
+    <div class="modal-sheet modal-scroll" role="dialog" aria-modal="true" aria-labelledby="setupInfoTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="setupInfoTitle">Supabase + Vercel ulash</h2>
+        <button type="button" class="icon-btn" id="closeSetupInfoBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="setup-steps">
+        <p><strong>1. Supabase loyiha:</strong> <code>supabase.com</code> da bepul loyiha oching va SQL Editor'da loyihadagi <code>supabase/schema.sql</code> faylini ishga tushiring.</p>
+        <p><strong>2. API kalitlar:</strong> <em>Settings → API</em> bo'limidan <code>Project URL</code> va <code>anon public</code> kalitni nusxalang.</p>
+        <p><strong>3. Admin ID:</strong> <code>@userinfobot</code> orqali Telegram ID raqamingizni oling va <code>settings.admin_telegram_ids</code> ga kiriting.</p>
+        <p><strong>4. Vercel deploy:</strong> Vercel'da <code>SUPABASE_URL</code>, <code>SUPABASE_ANON_KEY</code> va <code>ADMIN_TELEGRAM_IDS</code> o'zgaruvchilarini qo'shing (yoki statik drop uchun <code>config.js</code> ga yozing).</p>
+        <p class="field-hint">To'liq qadam-baqadam qo'llanma <code>README.md</code> faylida yozilgan.</p>
+      </div>
+      <button type="button" class="btn btn-primary btn-block mt-sm" id="closeSetupInfoFooterBtn">Tushunarli</button>
+    </div>
+  </div>
+
+  <!-- MODAL 7: Nusxalash / Oldindan ko'rish -->
+  <div class="modal-backdrop" id="summaryModal" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="summaryModalTitle">
+      <div class="modal-head">
+        <h2 class="modal-title" id="summaryModalTitle">Kunlik xulosa</h2>
+        <button type="button" class="icon-btn" id="closeSummaryModalBtn" aria-label="Yopish">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <textarea id="summaryModalText" class="summary-textarea" rows="10" readonly></textarea>
+      <div class="action-row-2 mt-sm">
+        <button type="button" class="btn btn-primary" id="copyModalTextBtn">Matnni nusxalash</button>
+        <button type="button" class="btn btn-secondary" id="closeSummaryModalFooterBtn">Yopish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
