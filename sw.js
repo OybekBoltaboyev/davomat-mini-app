@@ -2,10 +2,9 @@
 // Eski v1/v2 keshlarini avtomatik tozalaydi va doim serverdan yangi versiyani oladi;
 // faqat internet uzilgandagina oflayn zaxira keshidan foydalanadi.
 
-const CACHE_NAME = 'davomat-nazorati-v3';
+const CACHE_NAME = 'davomat-nazorati-v3.1';
 const SHELL_ASSETS = [
   './',
-  './index.html',
   './styles.css',
   './app.js',
   './icon.svg',
@@ -55,6 +54,6 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match('./index.html')))
+      .catch(() => caches.match(req).then((cached) => cached || caches.match('./')))
   );
 });

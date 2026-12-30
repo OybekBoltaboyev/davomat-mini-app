@@ -2,7 +2,7 @@
   "name": "Davomat Nazorati — Telegram Mini App",
   "short_name": "Davomat",
   "description": "Kundalik davomat, kelish-ketish, ruxsatli, dam olish va jarima/jazo nazorati ilovasi.",
-  "start_url": "./index.html",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#F3F5F8",
   "theme_color": "#1A73E8",
