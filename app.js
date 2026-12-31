@@ -87,6 +87,9 @@
     reportView: 'card',
 
     // Modal kontekstlari
+    cameraStream: null,
+    cameraAction: null,
+    cameraGpsPromise: null,
     pendingSelfie: null, // { action, blob, dataUrl, sizeKb, lat, lng, distanceMeters, gpsError }
     inspectingLogId: null,
     inspectKind: 'in',
@@ -342,72 +345,64 @@
     return s;
   }
 
-  // Selfi rasmni brauzerda max 800px, ~50-100 KB JPEG qilib siqish
-  function compressSelfieFile(file) {
+  // Jonli kamera kadrini max 800px, ~50-100 KB JPEG qilib siqish
+  function compressVideoFrame(videoEl) {
     return new Promise((resolve, reject) => {
-      if (!file || !file.type.startsWith('image/')) {
-        reject(new Error('Iltimos, rasm faylini tanlang.'));
+      if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
+        reject(new Error('Kamera kadri tayyor emas. Qayta urinib ko\'ring.'));
         return;
       }
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error('Rasmni o\'qib bo\'lmadi.'));
-      reader.onload = () => {
-        const img = new Image();
-        img.onerror = () => reject(new Error('Rasm formati qo\'llab-quvvatlanmadi.'));
-        img.onload = () => {
-          const maxDim = 800;
-          let w = img.naturalWidth || img.width || 640;
-          let h = img.naturalHeight || img.height || 480;
-          if (w > maxDim || h > maxDim) {
-            const ratio = Math.min(maxDim / w, maxDim / h);
-            w = Math.round(w * ratio);
-            h = Math.round(h * ratio);
-          }
 
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, w, h);
-          ctx.drawImage(img, 0, 0, w, h);
+      const maxDim = 800;
+      let w = videoEl.videoWidth;
+      let h = videoEl.videoHeight;
+      if (w > maxDim || h > maxDim) {
+        const ratio = Math.min(maxDim / w, maxDim / h);
+        w = Math.round(w * ratio);
+        h = Math.round(h * ratio);
+      }
 
-          const encodeAt = (quality, cb) => {
-            const dataUrl = canvas.toDataURL('image/jpeg', quality);
-            canvas.toBlob(
-              (blob) => {
-                if (!blob) {
-                  reject(new Error('Rasmni siqishda xatolik yuz berdi.'));
-                  return;
-                }
-                cb(blob, dataUrl);
-              },
-              'image/jpeg',
-              quality
-            );
-          };
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w, h);
+      // Old kamera ko'rinishini tabiiy (oyna effektisiz) saqlash
+      ctx.drawImage(videoEl, 0, 0, w, h);
 
-          encodeAt(0.62, (blob, dataUrl) => {
-            if (blob.size > 115 * 1024) {
-              encodeAt(0.48, (smallerBlob, smallerUrl) => {
-                resolve({
-                  blob: smallerBlob,
-                  dataUrl: smallerUrl,
-                  sizeKb: Math.max(1, Math.round(smallerBlob.size / 1024)),
-                });
-              });
-            } else {
-              resolve({
-                blob,
-                dataUrl,
-                sizeKb: Math.max(1, Math.round(blob.size / 1024)),
-              });
+      const encodeAt = (quality, cb) => {
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('Rasmni siqishda xatolik yuz berdi.'));
+              return;
             }
-          });
-        };
-        img.src = reader.result;
+            cb(blob, dataUrl);
+          },
+          'image/jpeg',
+          quality
+        );
       };
-      reader.readAsDataURL(file);
+
+      encodeAt(0.62, (blob, dataUrl) => {
+        if (blob.size > 115 * 1024) {
+          encodeAt(0.48, (smallerBlob, smallerUrl) => {
+            resolve({
+              blob: smallerBlob,
+              dataUrl: smallerUrl,
+              sizeKb: Math.max(1, Math.round(smallerBlob.size / 1024)),
+            });
+          });
+        } else {
+          resolve({
+            blob,
+            dataUrl,
+            sizeKb: Math.max(1, Math.round(blob.size / 1024)),
+          });
+        }
+      });
     });
   }
 
@@ -1581,13 +1576,13 @@
     const hasOut = Boolean(todayLog && (todayLog.check_out_at || todayLog.departure_time));
 
     $('empCheckInCard').classList.toggle('is-disabled', hasIn);
-    $('empCheckInInput').disabled = hasIn;
+    $('empCheckInCard').disabled = hasIn;
     $('empCheckInSub').textContent = hasIn
       ? `Kelish yozilgan (${todayLog.arrival_time})`
       : 'Ishga kelishni belgilash';
 
     $('empCheckOutCard').classList.toggle('is-disabled', !hasIn || hasOut);
-    $('empCheckOutInput').disabled = !hasIn || hasOut;
+    $('empCheckOutCard').disabled = !hasIn || hasOut;
     $('empCheckOutSub').textContent = !hasIn
       ? 'Avval kelishni belgilang'
       : hasOut
@@ -1804,17 +1799,142 @@
       .join('');
   }
 
-  async function handleEmployeeSelfiePick(action, fileInput) {
-    const file = fileInput.files && fileInput.files[0];
-    fileInput.value = '';
-    if (!file) return;
+  function stopCameraStream() {
+    if (state.cameraStream) {
+      try {
+        state.cameraStream.getTracks().forEach((t) => t.stop());
+      } catch (_) {}
+      state.cameraStream = null;
+    }
+    const video = $('cameraVideo');
+    if (video) {
+      try {
+        video.pause();
+      } catch (_) {}
+      video.srcObject = null;
+    }
+    const livePill = $('cameraLivePill');
+    if (livePill) livePill.hidden = true;
+    const captureBtn = $('cameraCaptureBtn');
+    if (captureBtn) {
+      captureBtn.disabled = true;
+      captureBtn.textContent = 'Suratga olish';
+    }
+  }
 
-    showToast('Selfi siqilmoqda va GPS olinmoqda...', 'info');
+  async function openLiveCameraModal(action) {
+    stopCameraStream();
+    state.cameraAction = action;
+    state.cameraGpsPromise = requestCurrentGps(8000);
+
+    $('cameraCaptureTitle').textContent =
+      action === 'check_in' ? 'Keldim — Jonli old kamera' : 'Ketdim — Jonli old kamera';
+    $('cameraOverlayState').hidden = false;
+    $('cameraStatusText').textContent = 'Old kamera ishga tushirilmoqda...';
+    $('cameraErrorBox').hidden = true;
+    $('cameraErrorBox').textContent = '';
+    $('cameraRetryBtn').hidden = true;
+    $('cameraLivePill').hidden = true;
+    $('cameraCaptureBtn').disabled = true;
+    $('cameraCaptureBtn').textContent = 'Suratga olish';
+
+    openModal('cameraCaptureModal');
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      $('cameraOverlayState').hidden = true;
+      $('cameraErrorBox').textContent =
+        'Ushbu qurilma yoki brauzerda jonli kamera API mavjud emas. Ilovani Telegram ilovasi yoki zamonaviy HTTPS brauzerda oching.';
+      $('cameraErrorBox').hidden = false;
+      $('cameraRetryBtn').hidden = false;
+      return;
+    }
+
     try {
-      const [compressed, gps] = await Promise.all([
-        compressSelfieFile(file),
-        requestCurrentGps(7500),
-      ]);
+      let stream = null;
+      const attempts = [
+        { video: { facingMode: { ideal: 'user' }, width: { ideal: 960 }, height: { ideal: 1280 } }, audio: false },
+        { video: { facingMode: 'user' }, audio: false },
+        { video: true, audio: false },
+      ];
+      let lastErr = null;
+      for (const constraints of attempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+            throw err;
+          }
+        }
+      }
+      if (!stream) throw lastErr || new Error('Kamerani ochib bo\'lmadi.');
+
+      // Modal foydalanuvchi tomonidan yopilgan bo'lsa, oqimni darhol to'xtatish
+      if ($('cameraCaptureModal').hidden) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      state.cameraStream = stream;
+      const video = $('cameraVideo');
+      video.srcObject = stream;
+      await video.play();
+
+      // Kadr o'lchami tayyor bo'lishini kutish
+      if (!video.videoWidth || !video.videoHeight) {
+        await new Promise((resolve) => {
+          const done = () => resolve();
+          video.addEventListener('loadedmetadata', done, { once: true });
+          setTimeout(done, 1200);
+        });
+      }
+
+      if ($('cameraCaptureModal').hidden) {
+        stopCameraStream();
+        return;
+      }
+
+      $('cameraOverlayState').hidden = true;
+      $('cameraLivePill').hidden = false;
+      $('cameraCaptureBtn').disabled = false;
+    } catch (err) {
+      stopCameraStream();
+      $('cameraOverlayState').hidden = true;
+      let msg = 'Kamerani ochib bo\'lmadi. Qayta urinib ko\'ring.';
+      if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        msg = 'Kameraga ruxsat berilmadi. Telegram yoki telefon sozlamalaridan kameraga ruxsat bering va "Qayta urinish" tugmasini bosing.';
+      } else if (err && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
+        msg = 'Qurilmada kamera topilmadi. Davomat uchun jonli kamera talab etiladi.';
+      } else if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
+        msg = 'Kamera boshqa ilova tomonidan band qilingan. Boshqa ilovani yopib qayta urinib ko\'ring.';
+      } else if (err && err.message) {
+        msg = err.message;
+      }
+      $('cameraErrorBox').textContent = msg;
+      $('cameraErrorBox').hidden = false;
+      $('cameraRetryBtn').hidden = false;
+    }
+  }
+
+  async function captureLiveCameraPhoto() {
+    const video = $('cameraVideo');
+    const action = state.cameraAction;
+    if (!action || !state.cameraStream || !video || !video.videoWidth) {
+      showToast('Kamera hali tayyor emas.', 'error');
+      return;
+    }
+
+    const captureBtn = $('cameraCaptureBtn');
+    captureBtn.disabled = true;
+    captureBtn.textContent = 'Tayyorlanmoqda...';
+
+    try {
+      const compressed = await compressVideoFrame(video);
+      stopCameraStream();
+
+      const gps = await (state.cameraGpsPromise || requestCurrentGps(7500));
+      state.cameraGpsPromise = null;
 
       const dist =
         gps.lat !== null && gps.lng !== null
@@ -1837,9 +1957,12 @@
         gpsError: gps.error || '',
       };
 
+      closeModal('cameraCaptureModal');
       openSelfieSubmitModal();
     } catch (err) {
-      showToast(err.message || 'Rasmga ishlov berishda xatolik', 'error');
+      captureBtn.disabled = false;
+      captureBtn.textContent = 'Suratga olish';
+      showToast(err.message || 'Suratga olishda xatolik yuz berdi', 'error');
     }
   }
 
@@ -2727,6 +2850,9 @@
   }
 
   function closeModal(id) {
+    if (id === 'cameraCaptureModal') {
+      stopCameraStream();
+    }
     const el = $(id);
     if (el) el.hidden = true;
   }
@@ -3189,9 +3315,30 @@
       });
     });
 
-    $('empCheckInInput').addEventListener('change', (e) => handleEmployeeSelfiePick('check_in', e.target));
-    $('empCheckOutInput').addEventListener('change', (e) => handleEmployeeSelfiePick('check_out', e.target));
+    $('empCheckInCard').addEventListener('click', () => {
+      if ($('empCheckInCard').disabled) return;
+      openLiveCameraModal('check_in');
+    });
+    $('empCheckOutCard').addEventListener('click', () => {
+      if ($('empCheckOutCard').disabled) return;
+      openLiveCameraModal('check_out');
+    });
+    $('cameraCaptureBtn').addEventListener('click', captureLiveCameraPhoto);
+    $('cameraRetryBtn').addEventListener('click', () => {
+      if (state.cameraAction) openLiveCameraModal(state.cameraAction);
+    });
+    $('retakeSelfieBtn').addEventListener('click', () => {
+      const act = state.pendingSelfie && state.pendingSelfie.action;
+      closeModal('selfieSubmitModal');
+      if (act) openLiveCameraModal(act);
+    });
     $('confirmSelfieSubmitBtn').addEventListener('click', confirmSelfieSubmission);
+    window.addEventListener('pagehide', stopCameraStream);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && !$('cameraCaptureModal').hidden) {
+        closeModal('cameraCaptureModal');
+      }
+    });
 
     $('empRangeChips').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-emp-range]');

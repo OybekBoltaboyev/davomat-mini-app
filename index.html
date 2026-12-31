@@ -489,12 +489,11 @@
           <div class="card">
             <h2 class="section-title">Selfi va GPS bilan qayd etish</h2>
             <p class="section-desc mb-sm">
-              Old kamera ochiladi, rasm brauzerda ~50–90 KB gacha siqiladi, GPS masofa va <strong>server vaqti</strong> yoziladi.
+              Faqat <strong>jonli old kamera</strong> orqali suratga olinadi (qurilma xotirasidan rasm yuklash o'chirilgan). Rasm ~50–90 KB gacha siqiladi, GPS masofa va <strong>server vaqti</strong> yoziladi.
             </p>
 
             <div class="selfie-cta-grid">
-              <label class="selfie-cta is-checkin" id="empCheckInCard" for="empCheckInInput">
-                <input type="file" id="empCheckInInput" accept="image/*" capture="user" hidden>
+              <button type="button" class="selfie-cta is-checkin" id="empCheckInCard">
                 <span class="selfie-cta-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
@@ -503,10 +502,9 @@
                 </span>
                 <span class="selfie-cta-title">Keldim (Selfi)</span>
                 <span class="selfie-cta-sub" id="empCheckInSub">Ishga kelishni belgilash</span>
-              </label>
+              </button>
 
-              <label class="selfie-cta is-checkout" id="empCheckOutCard" for="empCheckOutInput">
-                <input type="file" id="empCheckOutInput" accept="image/*" capture="user" hidden>
+              <button type="button" class="selfie-cta is-checkout" id="empCheckOutCard">
                 <span class="selfie-cta-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
@@ -516,7 +514,7 @@
                 </span>
                 <span class="selfie-cta-title">Ketdim (Selfi)</span>
                 <span class="selfie-cta-sub" id="empCheckOutSub">Ishdan ketishni belgilash</span>
-              </label>
+              </button>
             </div>
           </div>
 
@@ -939,6 +937,39 @@
   </div>
 
   <!-- ==================================================================== -->
+  <!-- MODAL 0: JONLI OLD KAMERA ORQALI SELFI OLISH                         -->
+  <!-- ==================================================================== -->
+  <div class="modal-backdrop" id="cameraCaptureModal" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="cameraCaptureTitle">
+      <div class="modal-header">
+        <h3 class="modal-title" id="cameraCaptureTitle">Jonli selfi</h3>
+        <button type="button" class="icon-btn" data-close-modal="cameraCaptureModal" aria-label="Yopish">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="camera-viewfinder">
+          <video id="cameraVideo" class="camera-video" autoplay playsinline muted></video>
+          <div class="camera-overlay-state" id="cameraOverlayState">
+            <div class="spinner" aria-hidden="true"></div>
+            <p class="camera-status-text" id="cameraStatusText">Old kamera ishga tushirilmoqda...</p>
+          </div>
+          <span class="camera-live-pill" id="cameraLivePill" hidden>● JONLI KAMERA</span>
+        </div>
+
+        <div class="error-box mt-sm" id="cameraErrorBox" hidden></div>
+
+        <p class="field-hint mt-xs mb-0">
+          Yuzingiz kadrda aniq ko'rinsin. Qurilma xotirasidan rasm yuklash o'chirilgan — faqat jonli kamera ruxsat etiladi.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-modal="cameraCaptureModal">Bekor qilish</button>
+        <button type="button" class="btn btn-secondary" id="cameraRetryBtn" hidden>Qayta urinish</button>
+        <button type="button" class="btn btn-primary" id="cameraCaptureBtn" disabled>Suratga olish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
   <!-- MODAL 1: XODIM SELFI YUBORISHNI TASDIQLASH                           -->
   <!-- ==================================================================== -->
   <div class="modal-backdrop" id="selfieSubmitModal" hidden>
@@ -965,7 +996,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-close-modal="selfieSubmitModal">Bekor qilish</button>
+        <button type="button" class="btn btn-secondary" id="retakeSelfieBtn">Qayta olish</button>
         <button type="button" class="btn btn-primary" id="confirmSelfieSubmitBtn">Tasdiqlash va yuborish</button>
       </div>
     </div>
