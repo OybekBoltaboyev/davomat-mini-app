@@ -90,6 +90,8 @@
     cameraStream: null,
     cameraAction: null,
     cameraGpsPromise: null,
+    lastGps: null,
+    tgLocationReady: false,
     pendingSelfie: null, // { action, blob, dataUrl, sizeKb, lat, lng, distanceMeters, gpsError }
     inspectingLogId: null,
     inspectKind: 'in',
@@ -406,7 +408,82 @@
     });
   }
 
-  function requestCurrentGps(timeoutMs = 8000) {
+  function requestTelegramLocationManager(timeoutMs = 7000) {
+    return new Promise((resolve) => {
+      const lm = state.tgWebApp && state.tgWebApp.LocationManager ? state.tgWebApp.LocationManager : null;
+      if (!lm || typeof lm.getLocation !== 'function') {
+        resolve(null);
+        return;
+      }
+
+      let finished = false;
+      const done = (val) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+
+      const fetchLoc = () => {
+        try {
+          if (lm.isLocationAvailable === false) {
+            done(null);
+            return;
+          }
+          lm.getLocation((loc) => {
+            if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
+              done({
+                lat: Number(loc.latitude.toFixed(6)),
+                lng: Number(loc.longitude.toFixed(6)),
+                accuracy: Math.round(loc.horizontal_accuracy || 0),
+                error: '',
+              });
+            } else {
+              done(null);
+            }
+          });
+        } catch (_) {
+          done(null);
+        }
+      };
+
+      if (lm.isInited || state.tgLocationReady) {
+        fetchLoc();
+      } else if (typeof lm.init === 'function') {
+        try {
+          lm.init(() => {
+            state.tgLocationReady = true;
+            fetchLoc();
+          });
+        } catch (_) {
+          done(null);
+        }
+      } else {
+        done(null);
+      }
+    });
+  }
+
+  async function requestCurrentGps(timeoutMs = 8000, forceFresh = false) {
+    // 45 soniya ichida olingan GPS bo'lsa qayta so'ramaslik (ruxsat oynasini takrorlamaslik)
+    if (!forceFresh && state.lastGps && Date.now() - state.lastGps.ts < 45000) {
+      return {
+        lat: state.lastGps.lat,
+        lng: state.lastGps.lng,
+        accuracy: state.lastGps.accuracy,
+        error: '',
+      };
+    }
+
+    // 1) Telegram Mini App ichida bo'lsa — Telegram'ning doimiy saqlanuvchi LocationManager API'si
+    const tgLoc = await requestTelegramLocationManager(Math.min(timeoutMs, 6500));
+    if (tgLoc && tgLoc.lat !== null && tgLoc.lng !== null) {
+      state.lastGps = { ...tgLoc, ts: Date.now() };
+      return tgLoc;
+    }
+
+    // 2) Brauzer / eski Telegram versiyalari uchun standart geolocation API
     return new Promise((resolve) => {
       if (!navigator.geolocation) {
         resolve({ lat: null, lng: null, error: 'Qurilmada GPS qo\'llab-quvvatlanmaydi.' });
@@ -414,12 +491,14 @@
       }
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          resolve({
+          const result = {
             lat: Number(pos.coords.latitude.toFixed(6)),
             lng: Number(pos.coords.longitude.toFixed(6)),
             accuracy: Math.round(pos.coords.accuracy || 0),
             error: '',
-          });
+          };
+          state.lastGps = { ...result, ts: Date.now() };
+          resolve(result);
         },
         (err) => {
           let msg = 'GPS joylashuv olinmadi.';
@@ -427,7 +506,7 @@
           else if (err && err.code === 3) msg = 'GPS javob vaqti tugadi.';
           resolve({ lat: null, lng: null, error: msg });
         },
-        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 15000 }
+        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 60000 }
       );
     });
   }
@@ -444,6 +523,11 @@
     try {
       tg.ready();
       tg.expand();
+      if (tg.LocationManager && typeof tg.LocationManager.init === 'function' && !tg.LocationManager.isInited) {
+        tg.LocationManager.init(() => {
+          state.tgLocationReady = true;
+        });
+      }
     } catch (_) {}
 
     state.tgInitData = String(tg.initData || '').trim();
@@ -1847,21 +1931,48 @@
     });
   }
 
+  function hasActiveCameraStream() {
+    return Boolean(
+      state.cameraStream &&
+        state.cameraStream.getVideoTracks &&
+        state.cameraStream.getVideoTracks().some((t) => t.readyState === 'live')
+    );
+  }
+
   async function openLiveCameraModal(action) {
-    stopCameraStream();
     state.cameraAction = action;
     state.cameraGpsPromise = null;
 
     $('cameraCaptureTitle').textContent =
       action === 'check_in' ? 'Keldim — Jonli old kamera' : 'Ketdim — Jonli old kamera';
-    $('cameraOverlayState').hidden = false;
-    $('cameraStatusText').textContent = 'Old kamera ishga tushirilmoqda...';
     $('cameraErrorBox').hidden = true;
     $('cameraErrorBox').textContent = '';
     $('cameraRetryBtn').hidden = true;
+    $('cameraCaptureBtn').textContent = 'Suratga olish';
+
+    // Agar kamera oqimi allaqachon faol bo'lsa (masalan "Qayta olish" bosilganda),
+    // ruxsatni qayta so'ramasdan mavjud oqimni darhol davom ettirish
+    if (hasActiveCameraStream()) {
+      const video = $('cameraVideo');
+      $('cameraOverlayState').hidden = true;
+      $('cameraLivePill').hidden = false;
+      $('cameraCaptureBtn').disabled = false;
+      openModal('cameraCaptureModal');
+      try {
+        if (video.srcObject !== state.cameraStream) {
+          video.srcObject = state.cameraStream;
+        }
+        await video.play();
+      } catch (_) {}
+      state.cameraGpsPromise = requestCurrentGps(7000);
+      return;
+    }
+
+    stopCameraStream();
+    $('cameraOverlayState').hidden = false;
+    $('cameraStatusText').textContent = 'Old kamera ishga tushirilmoqda...';
     $('cameraLivePill').hidden = true;
     $('cameraCaptureBtn').disabled = true;
-    $('cameraCaptureBtn').textContent = 'Suratga olish';
 
     openModal('cameraCaptureModal');
 
@@ -1981,7 +2092,9 @@
 
     try {
       const compressed = await compressVideoFrame(video);
-      stopCameraStream();
+      try {
+        video.pause();
+      } catch (_) {}
 
       const gps = await (state.cameraGpsPromise || requestCurrentGps(6000));
       state.cameraGpsPromise = null;
@@ -2007,7 +2120,8 @@
         gpsError: gps.error || '',
       };
 
-      closeModal('cameraCaptureModal');
+      // "Qayta olish" bosilsa ruxsat qayta so'ralmasligi uchun oqimni saqlab, oynani yashiramiz
+      $('cameraCaptureModal').hidden = true;
       openSelfieSubmitModal();
     } catch (err) {
       captureBtn.disabled = false;
@@ -2900,7 +3014,7 @@
   }
 
   function closeModal(id) {
-    if (id === 'cameraCaptureModal') {
+    if (id === 'cameraCaptureModal' || id === 'selfieSubmitModal') {
       stopCameraStream();
     }
     const el = $(id);
@@ -3379,14 +3493,14 @@
     });
     $('retakeSelfieBtn').addEventListener('click', () => {
       const act = state.pendingSelfie && state.pendingSelfie.action;
-      closeModal('selfieSubmitModal');
+      $('selfieSubmitModal').hidden = true;
       if (act) openLiveCameraModal(act);
     });
     $('confirmSelfieSubmitBtn').addEventListener('click', confirmSelfieSubmission);
     window.addEventListener('pagehide', stopCameraStream);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && !$('cameraCaptureModal').hidden) {
-        closeModal('cameraCaptureModal');
+      if (document.hidden && (!$('cameraCaptureModal').hidden || !$('selfieSubmitModal').hidden)) {
+        stopCameraStream();
       }
     });
 
