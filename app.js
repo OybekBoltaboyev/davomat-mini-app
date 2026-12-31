@@ -236,9 +236,11 @@
         arrival_time: '',
         arrival_status: '',
         late_minutes: 0,
+        early_arrival_minutes: 0,
         departure_time: '',
         departure_status: '',
         early_minutes: 0,
+        late_departure_minutes: 0,
       };
     }
     const startMin = parseMinutes(workStart) ?? 525;
@@ -247,27 +249,83 @@
     const depMin = parseMinutes(departureTime);
 
     let lateMinutes = 0;
+    let earlyArrivalMinutes = 0;
     let arrivalStatus = '';
     if (arrMin !== null) {
       lateMinutes = Math.max(0, arrMin - startMin);
-      arrivalStatus = lateMinutes > 0 ? 'Kech qoldi' : 'Vaqtida';
+      earlyArrivalMinutes = Math.max(0, startMin - arrMin);
+      arrivalStatus =
+        lateMinutes > 0
+          ? 'Kech qoldi'
+          : earlyArrivalMinutes > 0
+          ? 'Erta keldi'
+          : 'Vaqtida';
     }
 
     let earlyMinutes = 0;
+    let lateDepartureMinutes = 0;
     let departureStatus = '';
     if (depMin !== null) {
       earlyMinutes = Math.max(0, endMin - depMin);
-      departureStatus = earlyMinutes > 0 ? 'Erta ketdi' : 'Vaqtida';
+      lateDepartureMinutes = Math.max(0, depMin - endMin);
+      departureStatus =
+        earlyMinutes > 0
+          ? 'Erta ketdi'
+          : lateDepartureMinutes > 0
+          ? 'Kech ketdi'
+          : 'Vaqtida';
     }
 
     return {
       arrival_time: arrMin !== null ? arrivalTime : '',
       arrival_status: arrivalStatus,
       late_minutes: lateMinutes,
+      early_arrival_minutes: earlyArrivalMinutes,
       departure_time: depMin !== null ? departureTime : '',
       departure_status: departureStatus,
       early_minutes: earlyMinutes,
+      late_departure_minutes: lateDepartureMinutes,
     };
+  }
+
+  function getLogEarlyArrivalMinutes(log) {
+    if (!log || log.status !== 'Ishda') return 0;
+    if (log.early_arrival_minutes !== undefined && log.early_arrival_minutes !== null) {
+      return Math.max(0, Number(log.early_arrival_minutes) || 0);
+    }
+    const arrMin = parseMinutes(log.arrival_time);
+    const startMin = parseMinutes(log.scheduled_start || state.settings.work_start);
+    if (arrMin === null || startMin === null) return 0;
+    return Math.max(0, startMin - arrMin);
+  }
+
+  function getLogLateDepartureMinutes(log) {
+    if (!log || log.status !== 'Ishda') return 0;
+    if (log.late_departure_minutes !== undefined && log.late_departure_minutes !== null) {
+      return Math.max(0, Number(log.late_departure_minutes) || 0);
+    }
+    const depMin = parseMinutes(log.departure_time);
+    const endMin = parseMinutes(log.scheduled_end || state.settings.work_end);
+    if (depMin === null || endMin === null) return 0;
+    return Math.max(0, depMin - endMin);
+  }
+
+  function renderArrivalTimingBadge(log, showOnTime = true) {
+    if (!log || log.status !== 'Ishda' || !log.arrival_time) return '';
+    const late = Number(log.late_minutes || 0);
+    const earlyIn = getLogEarlyArrivalMinutes(log);
+    if (late > 0) return `<span class="badge badge-amber tabular">Kech qoldi: +${late} daq</span>`;
+    if (earlyIn > 0) return `<span class="badge badge-blue tabular">Erta keldi: ${earlyIn} daq</span>`;
+    return showOnTime ? '<span class="badge badge-green">Vaqtida keldi</span>' : '';
+  }
+
+  function renderDepartureTimingBadge(log, showOnTime = true) {
+    if (!log || log.status !== 'Ishda' || !log.departure_time) return '';
+    const earlyOut = Number(log.early_minutes || 0);
+    const lateOut = getLogLateDepartureMinutes(log);
+    if (earlyOut > 0) return `<span class="badge badge-amber tabular">Erta ketdi: -${earlyOut} daq</span>`;
+    if (lateOut > 0) return `<span class="badge badge-blue tabular">Kech ketdi: +${lateOut} daq</span>`;
+    return showOnTime ? '<span class="badge badge-green">Vaqtida ketdi</span>' : '';
   }
 
   function calculateDistanceMeters(lat1, lng1, lat2, lng2) {
@@ -944,6 +1002,7 @@
             arrival_time: m.arrival_time,
             arrival_status: m.arrival_status,
             late_minutes: m.late_minutes,
+            early_arrival_minutes: m.early_arrival_minutes,
             check_in_selfie_url: p.selfieUrl,
             lat: p.lat,
             lng: p.lng,
@@ -953,6 +1012,7 @@
             departure_time: '',
             departure_status: '',
             early_minutes: 0,
+            late_departure_minutes: 0,
             check_out_selfie_url: '',
             check_out_lat: null,
             check_out_lng: null,
@@ -983,11 +1043,18 @@
           if (existing.check_out_at) {
             throw new Error(`Bugun ketish allaqachon qayd etilgan (${existing.departure_time}).`);
           }
-          const m = computeAttendanceMetrics('Ishda', existing.arrival_time, now.local_time, db.settings.work_start, db.settings.work_end);
+          const m = computeAttendanceMetrics(
+            'Ishda',
+            existing.arrival_time,
+            now.local_time,
+            existing.scheduled_start || db.settings.work_start,
+            existing.scheduled_end || db.settings.work_end
+          );
           existing.check_out_at = new Date().toISOString();
           existing.departure_time = m.departure_time;
           existing.departure_status = m.departure_status;
           existing.early_minutes = m.early_minutes;
+          existing.late_departure_minutes = m.late_departure_minutes;
           existing.check_out_selfie_url = p.selfieUrl;
           existing.check_out_lat = p.lat;
           existing.check_out_lng = p.lng;
@@ -1120,9 +1187,11 @@
           arrival_time: m.arrival_time,
           arrival_status: m.arrival_status,
           late_minutes: m.late_minutes,
+          early_arrival_minutes: m.early_arrival_minutes,
           departure_time: m.departure_time,
           departure_status: m.departure_status,
           early_minutes: m.early_minutes,
+          late_departure_minutes: m.late_departure_minutes,
           verification_status: logPayload.verification_status || (row ? row.verification_status : 'admin_entry'),
           rejection_reason: logPayload.rejection_reason || '',
           note: logPayload.note || '',
@@ -1717,19 +1786,8 @@
       return;
     }
 
-    const lateBadge =
-      log.late_minutes > 0
-        ? `<span class="badge badge-amber tabular">Kech qoldi: +${log.late_minutes} daq</span>`
-        : log.arrival_time
-        ? '<span class="badge badge-green">Vaqtida keldi</span>'
-        : '';
-
-    const earlyBadge =
-      log.early_minutes > 0
-        ? `<span class="badge badge-amber tabular">Erta ketdi: -${log.early_minutes} daq</span>`
-        : log.departure_time
-        ? '<span class="badge badge-green">Vaqtida ketdi</span>'
-        : '';
+    const lateBadge = renderArrivalTimingBadge(log, true);
+    const earlyBadge = renderDepartureTimingBadge(log, true);
 
     const penaltyHtml =
       log.penalty_status && log.penalty_status !== "Yo'q"
@@ -1802,6 +1860,8 @@
     let presentDays = 0;
     let onTimeDays = 0;
     let totalLate = 0;
+    let totalEarlyIn = 0;
+    let totalLateOut = 0;
     let unpaidCount = 0;
 
     for (const l of myLogs) {
@@ -1809,14 +1869,21 @@
         presentDays++;
         if (l.late_minutes === 0 && l.arrival_time) onTimeDays++;
         totalLate += Number(l.late_minutes || 0);
+        totalEarlyIn += getLogEarlyArrivalMinutes(l);
+        totalLateOut += getLogLateDepartureMinutes(l);
       }
       if (l.punishment_status === "O'tamagan") unpaidCount++;
     }
+
+    const totalExtra = totalEarlyIn + totalLateOut;
 
     $('empKpiGrid').innerHTML = `
       <div class="kpi-card"><div class="kpi-val">${presentDays}</div><div class="kpi-label">Ishda (kun)</div></div>
       <div class="kpi-card"><div class="kpi-val">${onTimeDays}</div><div class="kpi-label">Vaqtida keldi</div></div>
       <div class="kpi-card"><div class="kpi-val">${totalLate} daq</div><div class="kpi-label">Jami kechikish</div></div>
+      <div class="kpi-card"><div class="kpi-val">${totalEarlyIn} daq</div><div class="kpi-label">Erta kelish</div></div>
+      <div class="kpi-card"><div class="kpi-val">${totalLateOut} daq</div><div class="kpi-label">Kech ketish</div></div>
+      <div class="kpi-card"><div class="kpi-val">+${totalExtra} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
     `;
 
     const listEl = $('empHistoryList');
@@ -1827,8 +1894,8 @@
 
     listEl.innerHTML = myLogs
       .map((l) => {
-        const lateTxt = l.late_minutes > 0 ? `<span class="badge badge-amber tabular">+${l.late_minutes} daq kech</span>` : '';
-        const earlyTxt = l.early_minutes > 0 ? `<span class="badge badge-amber tabular">-${l.early_minutes} daq erta</span>` : '';
+        const arrBadge = renderArrivalTimingBadge(l, false);
+        const depBadge = renderDepartureTimingBadge(l, false);
         const penTxt =
           l.penalty_status && l.penalty_status !== "Yo'q"
             ? `<span class="badge badge-red">${escapeHtml(l.penalty_status)}${l.penalty_reason ? ': ' + escapeHtml(l.penalty_reason) : ''} (${escapeHtml(l.punishment_status)})</span>`
@@ -1844,8 +1911,8 @@
               ${renderStatusBadgeHtml(l.status)}
             </div>
             <div class="badge-row">
-              ${lateTxt}
-              ${earlyTxt}
+              ${arrBadge}
+              ${depBadge}
               ${renderVerificationBadgeHtml(l.verification_status)}
               ${renderDistanceBadgeHtml(l.distance_meters, l.lat, l.lng)}
               ${penTxt}
@@ -2147,17 +2214,23 @@
     let isLateOrEarly = false;
     if (p.action === 'check_in') {
       const late = Math.max(0, nowMin - startMin);
+      const earlyIn = Math.max(0, startMin - nowMin);
       isLateOrEarly = late > 0;
       timeBadge =
         late > 0
           ? `<span class="badge badge-amber tabular">Server: ${escapeHtml(state.serverTime)} (+${late} daq kech)</span>`
+          : earlyIn > 0
+          ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (${earlyIn} daq erta)</span>`
           : `<span class="badge badge-green tabular">Server: ${escapeHtml(state.serverTime)} (Vaqtida)</span>`;
     } else {
       const early = Math.max(0, endMin - nowMin);
+      const lateOut = Math.max(0, nowMin - endMin);
       isLateOrEarly = early > 0;
       timeBadge =
         early > 0
           ? `<span class="badge badge-amber tabular">Server: ${escapeHtml(state.serverTime)} (-${early} daq erta)</span>`
+          : lateOut > 0
+          ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (+${lateOut} daq kech ketdi)</span>`
           : `<span class="badge badge-green tabular">Server: ${escapeHtml(state.serverTime)} (Vaqtida)</span>`;
     }
 
@@ -2286,7 +2359,10 @@
     }
 
     let presentCount = 0;
+    let earlyInCount = 0;
     let lateCount = 0;
+    let lateOutCount = 0;
+    let dailyExtraMin = 0;
     let leaveOrOffCount = 0;
     let absentOrUnmarked = 0;
     let pendingSelfieCount = 0;
@@ -2299,7 +2375,12 @@
       } else {
         if (log.status === 'Ishda') {
           presentCount++;
+          const earlyIn = getLogEarlyArrivalMinutes(log);
+          const lateOut = getLogLateDepartureMinutes(log);
+          if (earlyIn > 0) earlyInCount++;
           if (log.late_minutes > 0) lateCount++;
+          if (lateOut > 0) lateOutCount++;
+          dailyExtraMin += earlyIn + lateOut;
         } else if (log.status === 'Ruxsatli' || log.status === 'Dam olish') {
           leaveOrOffCount++;
         } else {
@@ -2313,7 +2394,10 @@
 
     $('dailyKpiGrid').innerHTML = `
       <div class="kpi-card"><div class="kpi-val">${presentCount}/${team.length}</div><div class="kpi-label">Ishda</div></div>
+      <div class="kpi-card"><div class="kpi-val">${earlyInCount}</div><div class="kpi-label">Erta keldi</div></div>
       <div class="kpi-card"><div class="kpi-val">${lateCount}</div><div class="kpi-label">Kech qoldi</div></div>
+      <div class="kpi-card"><div class="kpi-val">${lateOutCount}</div><div class="kpi-label">Kech ketdi</div></div>
+      <div class="kpi-card"><div class="kpi-val">+${dailyExtraMin} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
       <div class="kpi-card"><div class="kpi-val">${leaveOrOffCount}</div><div class="kpi-label">Ruxsat / Dam</div></div>
       <div class="kpi-card"><div class="kpi-val">${absentOrUnmarked}</div><div class="kpi-label">Kelmadi / Yo'q</div></div>
       <div class="kpi-card"><div class="kpi-val">${pendingSelfieCount}</div><div class="kpi-label">Selfi kutmoqda</div></div>
@@ -2324,7 +2408,9 @@
       const f = state.dailyFilter;
       if (f === 'all') return true;
       if (f === 'present') return log && log.status === 'Ishda';
+      if (f === 'early_in') return log && log.status === 'Ishda' && getLogEarlyArrivalMinutes(log) > 0;
       if (f === 'late') return log && log.status === 'Ishda' && log.late_minutes > 0;
+      if (f === 'late_out') return log && log.status === 'Ishda' && getLogLateDepartureMinutes(log) > 0;
       if (f === 'absent') return !log || log.status === 'Sababsiz kelmadi';
       if (f === 'pending') return log && log.verification_status === 'pending';
       if (f === 'outside') return log && isLogOutsideRadius(log);
@@ -2359,19 +2445,8 @@
           `;
         }
 
-        const lateBadge =
-          log.late_minutes > 0
-            ? `<span class="badge badge-amber tabular">+${log.late_minutes} daq kech</span>`
-            : log.status === 'Ishda' && log.arrival_time
-            ? '<span class="badge badge-green">Vaqtida keldi</span>'
-            : '';
-
-        const earlyBadge =
-          log.early_minutes > 0
-            ? `<span class="badge badge-amber tabular">-${log.early_minutes} daq erta</span>`
-            : log.status === 'Ishda' && log.departure_time
-            ? '<span class="badge badge-green">Vaqtida ketdi</span>'
-            : '';
+        const lateBadge = renderArrivalTimingBadge(log, true);
+        const earlyBadge = renderDepartureTimingBadge(log, true);
 
         const penBadge =
           log.penalty_status && log.penalty_status !== "Yo'q"
@@ -2461,8 +2536,11 @@
       if (l.work_date === date) map.set(l.user_id, l);
     }
 
+    const earlyIn = [];
     const onTime = [];
     const late = [];
+    const lateOut = [];
+    const earlyOut = [];
     const leave = [];
     const dayOff = [];
     const absent = [];
@@ -2475,12 +2553,23 @@
         continue;
       }
       if (l.status === 'Ishda') {
+        const earlyInMin = getLogEarlyArrivalMinutes(l);
+        const lateOutMin = getLogLateDepartureMinutes(l);
+
         if (l.late_minutes > 0) {
           late.push(
             `${u.full_name} (${l.arrival_time}, +${l.late_minutes} daq${l.note ? ' — ' + l.note : ''})`
           );
+        } else if (earlyInMin > 0) {
+          earlyIn.push(`${u.full_name} (${l.arrival_time}, ${earlyInMin} daq erta)`);
         } else {
           onTime.push(`${u.full_name}${l.arrival_time ? ' (' + l.arrival_time + ')' : ''}`);
+        }
+
+        if (lateOutMin > 0) {
+          lateOut.push(`${u.full_name} (${l.departure_time}, +${lateOutMin} daq)`);
+        } else if (l.early_minutes > 0) {
+          earlyOut.push(`${u.full_name} (${l.departure_time}, -${l.early_minutes} daq)`);
         }
       } else if (l.status === 'Ruxsatli') {
         leave.push(`${u.full_name}${l.note ? ' (' + l.note + ')' : ''}`);
@@ -2502,12 +2591,21 @@
       `⏰ Ish tartibi: ${state.settings.work_start} – ${state.settings.work_end}`,
       `👥 Jami jamoa: ${team.length} nafar`,
       '',
+      `🌅 Erta keldi (${earlyIn.length}): ${earlyIn.length ? earlyIn.join(', ') : '—'}`,
       `✅ Vaqtida keldi (${onTime.length}): ${onTime.length ? onTime.join(', ') : '—'}`,
       `⚠️ Kech qoldi (${late.length}): ${late.length ? late.join('; ') : '—'}`,
+      `🌙 Kech ketdi (${lateOut.length}): ${lateOut.length ? lateOut.join(', ') : '—'}`,
+    ];
+
+    if (earlyOut.length) {
+      lines.push(`⏳ Erta ketdi (${earlyOut.length}): ${earlyOut.join(', ')}`);
+    }
+
+    lines.push(
       `🟦 Ruxsatli (${leave.length}): ${leave.length ? leave.join(', ') : '—'}`,
       `🏖 Dam olish (${dayOff.length}): ${dayOff.length ? dayOff.join(', ') : '—'}`,
-      `❌ Kelmadi (${absent.length}): ${absent.length ? absent.join(', ') : '—'}`,
-    ];
+      `❌ Kelmadi (${absent.length}): ${absent.length ? absent.join(', ') : '—'}`
+    );
 
     if (penalties.length) {
       lines.push('', `⚖️ Jarima va jazo (${penalties.length}):`, ...penalties.map((p) => `• ${p}`));
@@ -2531,12 +2629,17 @@
     for (const u of team) {
       statsByUser.set(u.id, {
         user: u,
+        earlyInDays: 0,
+        earlyInMinTotal: 0,
         onTimeIn: 0,
         lateDays: 0,
         lateMinTotal: 0,
+        lateOutDays: 0,
+        lateOutMinTotal: 0,
         onTimeOut: 0,
         earlyDays: 0,
         earlyMinTotal: 0,
+        extraMinTotal: 0,
         leaveDays: 0,
         offDays: 0,
         absentDays: 0,
@@ -2554,11 +2657,18 @@
       if (!st) continue;
 
       if (l.status === 'Ishda') {
+        const earlyInMin = getLogEarlyArrivalMinutes(l);
+        const lateOutMin = getLogLateDepartureMinutes(l);
+
         if (l.late_minutes > 0) {
           st.lateDays++;
           st.lateMinTotal += Number(l.late_minutes || 0);
         } else if (l.arrival_time) {
           st.onTimeIn++;
+          if (earlyInMin > 0) {
+            st.earlyInDays++;
+            st.earlyInMinTotal += earlyInMin;
+          }
         }
 
         if (l.early_minutes > 0) {
@@ -2566,7 +2676,13 @@
           st.earlyMinTotal += Number(l.early_minutes || 0);
         } else if (l.departure_time) {
           st.onTimeOut++;
+          if (lateOutMin > 0) {
+            st.lateOutDays++;
+            st.lateOutMinTotal += lateOutMin;
+          }
         }
+
+        st.extraMinTotal = st.earlyInMinTotal + st.lateOutMinTotal;
       } else if (l.status === 'Ruxsatli') {
         st.leaveDays++;
       } else if (l.status === 'Dam olish') {
@@ -2589,6 +2705,9 @@
   function renderAdminReport() {
     const rows = computeReportStats();
 
+    let totalEarlyInMin = 0;
+    let totalLateOutMin = 0;
+    let totalExtraMin = 0;
     let totalLateMin = 0;
     let totalEarlyMin = 0;
     let totalAbsent = 0;
@@ -2597,6 +2716,9 @@
     let totalOutside = 0;
 
     for (const r of rows) {
+      totalEarlyInMin += r.earlyInMinTotal;
+      totalLateOutMin += r.lateOutMinTotal;
+      totalExtraMin += r.extraMinTotal;
       totalLateMin += r.lateMinTotal;
       totalEarlyMin += r.earlyMinTotal;
       totalAbsent += r.absentDays;
@@ -2606,6 +2728,9 @@
     }
 
     $('reportKpiGrid').innerHTML = `
+      <div class="kpi-card"><div class="kpi-val">${totalEarlyInMin} daq</div><div class="kpi-label">Jami erta kelish</div></div>
+      <div class="kpi-card"><div class="kpi-val">${totalLateOutMin} daq</div><div class="kpi-label">Jami kech ketish</div></div>
+      <div class="kpi-card"><div class="kpi-val">+${totalExtraMin} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
       <div class="kpi-card"><div class="kpi-val">${totalLateMin} daq</div><div class="kpi-label">Jami kechikish</div></div>
       <div class="kpi-card"><div class="kpi-val">${totalEarlyMin} daq</div><div class="kpi-label">Jami erta ketish</div></div>
       <div class="kpi-card"><div class="kpi-val">${totalAbsent}</div><div class="kpi-label">Sababsiz kun</div></div>
@@ -2620,7 +2745,7 @@
 
     if (!rows.length) {
       $('reportCardsWrap').innerHTML = '<div class="card empty-box">Hisobot uchun ma\'lumot topilmadi.</div>';
-      $('reportTableBody').innerHTML = '<tr><td colspan="14">Ma\'lumot topilmadi</td></tr>';
+      $('reportTableBody').innerHTML = '<tr><td colspan="19">Ma\'lumot topilmadi</td></tr>';
       return;
     }
 
@@ -2637,10 +2762,13 @@
             }
           </div>
           <div class="stat-mini-grid">
+            <div class="stat-mini"><span class="stat-mini-lbl">Erta keldi</span><span class="stat-mini-val">${r.earlyInDays} (${r.earlyInMinTotal} daq)</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Vaqtida keldi</span><span class="stat-mini-val">${r.onTimeIn}</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Kech qoldi</span><span class="stat-mini-val">${r.lateDays} (${r.lateMinTotal} daq)</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Kech ketdi</span><span class="stat-mini-val">${r.lateOutDays} (${r.lateOutMinTotal} daq)</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Vaqtida ketdi</span><span class="stat-mini-val">${r.onTimeOut}</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Erta ketdi</span><span class="stat-mini-val">${r.earlyDays} (${r.earlyMinTotal} daq)</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Qo'shimcha vaqt</span><span class="stat-mini-val">+${r.extraMinTotal} daq</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Ruxsat / Dam</span><span class="stat-mini-val">${r.leaveDays} / ${r.offDays}</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Sababsiz</span><span class="stat-mini-val">${r.absentDays}</span></div>
             <div class="stat-mini"><span class="stat-mini-lbl">Radius tashqari</span><span class="stat-mini-val">${r.outsideDays}</span></div>
@@ -2657,12 +2785,17 @@
         (r) => `
         <tr>
           <td><strong>${escapeHtml(r.user.full_name)}</strong></td>
+          <td>${r.earlyInDays}</td>
+          <td>${r.earlyInMinTotal}</td>
           <td>${r.onTimeIn}</td>
           <td>${r.lateDays}</td>
           <td>${r.lateMinTotal}</td>
+          <td>${r.lateOutDays}</td>
+          <td>${r.lateOutMinTotal}</td>
           <td>${r.onTimeOut}</td>
           <td>${r.earlyDays}</td>
           <td>${r.earlyMinTotal}</td>
+          <td>${r.extraMinTotal}</td>
           <td>${r.leaveDays}</td>
           <td>${r.offDays}</td>
           <td>${r.absentDays}</td>
@@ -2681,12 +2814,17 @@
     const headers = [
       'Xodim',
       'Telegram ID',
+      'Erta keldi (kun)',
+      'Jami erta kelish (daq)',
       'Vaqtida keldi (kun)',
       'Kech qoldi (kun)',
       'Jami kechikish (daq)',
+      'Kech ketdi (kun)',
+      'Jami kech ketish (daq)',
       'Vaqtida ketdi (kun)',
       'Erta ketdi (kun)',
       'Jami erta ketish (daq)',
+      "Qo'shimcha vaqt (daq)",
       'Ruxsatli (kun)',
       'Dam olish (kun)',
       'Sababsiz kelmadi (kun)',
@@ -2701,12 +2839,17 @@
         [
           r.user.full_name,
           r.user.telegram_id || '',
+          r.earlyInDays,
+          r.earlyInMinTotal,
           r.onTimeIn,
           r.lateDays,
           r.lateMinTotal,
+          r.lateOutDays,
+          r.lateOutMinTotal,
           r.onTimeOut,
           r.earlyDays,
           r.earlyMinTotal,
+          r.extraMinTotal,
           r.leaveDays,
           r.offDays,
           r.absentDays,
@@ -2783,8 +2926,8 @@
               ${renderStatusBadgeHtml(l.status)}
             </div>
             <div class="badge-row">
-              ${l.late_minutes > 0 ? `<span class="badge badge-amber tabular">+${l.late_minutes} daq kech</span>` : ''}
-              ${l.early_minutes > 0 ? `<span class="badge badge-amber tabular">-${l.early_minutes} daq erta</span>` : ''}
+              ${renderArrivalTimingBadge(l, false)}
+              ${renderDepartureTimingBadge(l, false)}
               ${renderVerificationBadgeHtml(l.verification_status)}
               ${renderDistanceBadgeHtml(l.distance_meters, l.lat, l.lng)}
               ${
@@ -2844,10 +2987,13 @@
       'Holat',
       'Keldi',
       'Kelish holati',
+      'Erta kelish (daq)',
       'Kechikish (daq)',
       'Ketdi',
       'Ketish holati',
       'Erta ketish (daq)',
+      'Kech ketish (daq)',
+      "Qo'shimcha vaqt (daq)",
       'GPS masofa (m)',
       'Latitude',
       'Longitude',
@@ -2861,6 +3007,8 @@
     const lines = [headers.map(toCsvCell).join(',')];
     for (const l of logs) {
       const u = userMap.get(l.user_id);
+      const earlyInMin = getLogEarlyArrivalMinutes(l);
+      const lateOutMin = getLogLateDepartureMinutes(l);
       lines.push(
         [
           l.work_date,
@@ -2869,10 +3017,13 @@
           l.status,
           l.arrival_time,
           l.arrival_status,
+          earlyInMin,
           l.late_minutes,
           l.departure_time,
           l.departure_status,
           l.early_minutes,
+          lateOutMin,
+          earlyInMin + lateOutMin,
           l.distance_meters ?? '',
           l.lat ?? '',
           l.lng ?? '',
@@ -3113,12 +3264,16 @@
     $('editArrivalCalcHint').textContent = m.arrival_time
       ? m.late_minutes > 0
         ? `Kech qoldi: +${m.late_minutes} daqiqa`
+        : m.early_arrival_minutes > 0
+        ? `Erta keldi: ${m.early_arrival_minutes} daqiqa`
         : 'Vaqtida keldi (0 daq)'
       : `Reja: ${state.settings.work_start}`;
 
     $('editDepartureCalcHint').textContent = m.departure_time
       ? m.early_minutes > 0
         ? `Erta ketdi: -${m.early_minutes} daqiqa`
+        : m.late_departure_minutes > 0
+        ? `Kech ketdi: +${m.late_departure_minutes} daqiqa`
         : 'Vaqtida ketdi (0 daq)'
       : `Reja: ${state.settings.work_end}`;
   }
@@ -3899,7 +4054,7 @@
         `📊 Umumiy davomat hisoboti (${from} — ${to})`,
         ...rows.map(
           (r) =>
-            `• ${r.user.full_name}: Vaqtida ${r.onTimeIn}, Kech ${r.lateDays} (${r.lateMinTotal} daq), Sababsiz ${r.absentDays}, Jarima ${r.penaltyCount}, O'talmagan ${r.unpaidCount}`
+            `• ${r.user.full_name}: Erta keldi ${r.earlyInDays} (${r.earlyInMinTotal} daq), Vaqtida ${r.onTimeIn}, Kech qoldi ${r.lateDays} (${r.lateMinTotal} daq), Kech ketdi ${r.lateOutDays} (${r.lateOutMinTotal} daq), Erta ketdi ${r.earlyDays} (${r.earlyMinTotal} daq), Qo'shimcha +${r.extraMinTotal} daq, Sababsiz ${r.absentDays}, Jarima ${r.penaltyCount}, O'talmagan ${r.unpaidCount}`
         ),
       ];
       copyToClipboard(lines.join('\n'), 'Hisobot xulosasi nusxalandi!');

@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS public.attendance_logs (
   arrival_time text NOT NULL DEFAULT '',
   arrival_status text NOT NULL DEFAULT '',
   late_minutes integer NOT NULL DEFAULT 0 CHECK (late_minutes >= 0),
+  early_arrival_minutes integer NOT NULL DEFAULT 0 CHECK (early_arrival_minutes >= 0),
   check_in_selfie_url text NOT NULL DEFAULT '',
   lat double precision,
   lng double precision,
@@ -147,6 +148,7 @@ CREATE TABLE IF NOT EXISTS public.attendance_logs (
   departure_time text NOT NULL DEFAULT '',
   departure_status text NOT NULL DEFAULT '',
   early_minutes integer NOT NULL DEFAULT 0 CHECK (early_minutes >= 0),
+  late_departure_minutes integer NOT NULL DEFAULT 0 CHECK (late_departure_minutes >= 0),
   check_out_selfie_url text NOT NULL DEFAULT '',
   check_out_lat double precision,
   check_out_lng double precision,
@@ -178,6 +180,9 @@ CREATE TABLE IF NOT EXISTS public.attendance_logs (
 
   CONSTRAINT attendance_logs_user_date_uniq UNIQUE (user_id, work_date)
 );
+
+ALTER TABLE public.attendance_logs ADD COLUMN IF NOT EXISTS early_arrival_minutes integer NOT NULL DEFAULT 0 CHECK (early_arrival_minutes >= 0);
+ALTER TABLE public.attendance_logs ADD COLUMN IF NOT EXISTS late_departure_minutes integer NOT NULL DEFAULT 0 CHECK (late_departure_minutes >= 0);
 
 CREATE INDEX IF NOT EXISTS idx_attendance_work_date ON public.attendance_logs (work_date DESC);
 CREATE INDEX IF NOT EXISTS idx_attendance_user_date ON public.attendance_logs (user_id, work_date DESC);
@@ -1477,7 +1482,9 @@ DECLARE
   v_start_min integer;
   v_end_min integer;
   v_late_min integer := 0;
+  v_early_arr_min integer := 0;
   v_early_min integer := 0;
+  v_late_dep_min integer := 0;
   v_distance integer := NULL;
   v_clean_note text := trim(coalesce(p_note, ''));
   v_merged_note text;
@@ -1521,6 +1528,7 @@ BEGIN
     END IF;
 
     v_late_min := greatest(0, v_now_min - v_start_min);
+    v_early_arr_min := greatest(0, v_start_min - v_now_min);
 
     v_merged_note := CASE
       WHEN v_clean_note = '' THEN coalesce(v_existing.note, '')
@@ -1530,7 +1538,7 @@ BEGIN
 
     INSERT INTO public.attendance_logs (
       user_id, work_date, status,
-      check_in_at, arrival_time, arrival_status, late_minutes,
+      check_in_at, arrival_time, arrival_status, late_minutes, early_arrival_minutes,
       check_in_selfie_url, lat, lng, distance_meters, check_in_note,
       verification_status, rejection_reason, note,
       scheduled_start, scheduled_end, updated_at
@@ -1538,8 +1546,12 @@ BEGIN
     VALUES (
       v_user.id, v_work_date, 'Ishda',
       now(), v_local_time,
-      CASE WHEN v_late_min > 0 THEN 'Kech qoldi' ELSE 'Vaqtida' END,
-      v_late_min,
+      CASE
+        WHEN v_late_min > 0 THEN 'Kech qoldi'
+        WHEN v_early_arr_min > 0 THEN 'Erta keldi'
+        ELSE 'Vaqtida'
+      END,
+      v_late_min, v_early_arr_min,
       p_selfie_url, p_lat, p_lng, v_distance, v_clean_note,
       'pending', '', v_merged_note,
       v_settings.work_start, v_settings.work_end, now()
@@ -1550,6 +1562,7 @@ BEGIN
       arrival_time = EXCLUDED.arrival_time,
       arrival_status = EXCLUDED.arrival_status,
       late_minutes = EXCLUDED.late_minutes,
+      early_arrival_minutes = EXCLUDED.early_arrival_minutes,
       check_in_selfie_url = EXCLUDED.check_in_selfie_url,
       lat = EXCLUDED.lat,
       lng = EXCLUDED.lng,
@@ -1571,7 +1584,9 @@ BEGIN
       RAISE EXCEPTION 'Bugun ketish allaqachon qayd etilgan (%).', v_existing.departure_time;
     END IF;
 
+    v_end_min := coalesce(public.parse_hhmm_minutes(v_existing.scheduled_end, NULL), v_end_min);
     v_early_min := greatest(0, v_end_min - v_now_min);
+    v_late_dep_min := greatest(0, v_now_min - v_end_min);
 
     v_merged_note := CASE
       WHEN v_clean_note = '' THEN coalesce(v_existing.note, '')
@@ -1582,8 +1597,13 @@ BEGIN
     UPDATE public.attendance_logs
     SET check_out_at = now(),
         departure_time = v_local_time,
-        departure_status = CASE WHEN v_early_min > 0 THEN 'Erta ketdi' ELSE 'Vaqtida' END,
+        departure_status = CASE
+          WHEN v_early_min > 0 THEN 'Erta ketdi'
+          WHEN v_late_dep_min > 0 THEN 'Kech ketdi'
+          ELSE 'Vaqtida'
+        END,
         early_minutes = v_early_min,
+        late_departure_minutes = v_late_dep_min,
         check_out_selfie_url = p_selfie_url,
         check_out_lat = p_lat,
         check_out_lng = p_lng,
@@ -1985,7 +2005,9 @@ DECLARE
   v_start_min integer;
   v_end_min integer;
   v_late_min integer := 0;
+  v_early_arr_min integer := 0;
   v_early_min integer := 0;
+  v_late_dep_min integer := 0;
   v_arr_status text := '';
   v_dep_status text := '';
   v_verify_status text;
@@ -2017,14 +2039,24 @@ BEGIN
 
     IF v_arr_min IS NOT NULL THEN
       v_late_min := greatest(0, v_arr_min - v_start_min);
-      v_arr_status := CASE WHEN v_late_min > 0 THEN 'Kech qoldi' ELSE 'Vaqtida' END;
+      v_early_arr_min := greatest(0, v_start_min - v_arr_min);
+      v_arr_status := CASE
+        WHEN v_late_min > 0 THEN 'Kech qoldi'
+        WHEN v_early_arr_min > 0 THEN 'Erta keldi'
+        ELSE 'Vaqtida'
+      END;
     ELSE
       v_arr_time := '';
     END IF;
 
     IF v_dep_min IS NOT NULL THEN
       v_early_min := greatest(0, v_end_min - v_dep_min);
-      v_dep_status := CASE WHEN v_early_min > 0 THEN 'Erta ketdi' ELSE 'Vaqtida' END;
+      v_late_dep_min := greatest(0, v_dep_min - v_end_min);
+      v_dep_status := CASE
+        WHEN v_early_min > 0 THEN 'Erta ketdi'
+        WHEN v_late_dep_min > 0 THEN 'Kech ketdi'
+        ELSE 'Vaqtida'
+      END;
     ELSE
       v_dep_time := '';
     END IF;
@@ -2035,7 +2067,9 @@ BEGIN
     v_arr_status := '';
     v_dep_status := '';
     v_late_min := 0;
+    v_early_arr_min := 0;
     v_early_min := 0;
+    v_late_dep_min := 0;
   END IF;
 
   v_verify_status := coalesce(nullif(p_log->>'verification_status', ''), 'admin_entry');
@@ -2055,16 +2089,16 @@ BEGIN
 
   INSERT INTO public.attendance_logs (
     user_id, work_date, status,
-    arrival_time, arrival_status, late_minutes,
-    departure_time, departure_status, early_minutes,
+    arrival_time, arrival_status, late_minutes, early_arrival_minutes,
+    departure_time, departure_status, early_minutes, late_departure_minutes,
     verification_status, verified_by, verified_at, rejection_reason,
     note, penalty_status, penalty_reason, punishment_status, extra_note,
     scheduled_start, scheduled_end, updated_at
   )
   VALUES (
     v_user_id, v_work_date, v_status,
-    v_arr_time, v_arr_status, v_late_min,
-    v_dep_time, v_dep_status, v_early_min,
+    v_arr_time, v_arr_status, v_late_min, v_early_arr_min,
+    v_dep_time, v_dep_status, v_early_min, v_late_dep_min,
     v_verify_status,
     CASE WHEN v_verify_status IN ('approved', 'rejected') THEN v_admin.id ELSE NULL END,
     CASE WHEN v_verify_status IN ('approved', 'rejected') THEN now() ELSE NULL END,
@@ -2081,9 +2115,11 @@ BEGIN
     arrival_time = EXCLUDED.arrival_time,
     arrival_status = EXCLUDED.arrival_status,
     late_minutes = EXCLUDED.late_minutes,
+    early_arrival_minutes = EXCLUDED.early_arrival_minutes,
     departure_time = EXCLUDED.departure_time,
     departure_status = EXCLUDED.departure_status,
     early_minutes = EXCLUDED.early_minutes,
+    late_departure_minutes = EXCLUDED.late_departure_minutes,
     verification_status = EXCLUDED.verification_status,
     verified_by = COALESCE(EXCLUDED.verified_by, public.attendance_logs.verified_by),
     verified_at = COALESCE(EXCLUDED.verified_at, public.attendance_logs.verified_at),
