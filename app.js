@@ -1822,10 +1822,35 @@
     }
   }
 
+  function withTimeout(promise, ms, timeoutMessage) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(timeoutMessage));
+      }, ms);
+      promise.then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
   async function openLiveCameraModal(action) {
     stopCameraStream();
     state.cameraAction = action;
-    state.cameraGpsPromise = requestCurrentGps(8000);
+    state.cameraGpsPromise = null;
 
     $('cameraCaptureTitle').textContent =
       action === 'check_in' ? 'Keldim — Jonli old kamera' : 'Ketdim — Jonli old kamera';
@@ -1850,20 +1875,31 @@
     }
 
     try {
+      // Android Telegram WebView'da tez ochilishi uchun yengil parametrlar;
+      // GPS so'rovi kamera ochilgandan KEYIN boshlanadi (ruxsat oynalari to'qnashmasligi uchun).
       let stream = null;
       const attempts = [
-        { video: { facingMode: { ideal: 'user' }, width: { ideal: 960 }, height: { ideal: 1280 } }, audio: false },
+        { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
         { video: { facingMode: 'user' }, audio: false },
         { video: true, audio: false },
       ];
       let lastErr = null;
       for (const constraints of attempts) {
         try {
-          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          stream = await withTimeout(
+            navigator.mediaDevices.getUserMedia(constraints),
+            10000,
+            'Kamera javob bermadi (vaqt tugadi). Telefon sozlamalarida Telegram ilovasiga Kamera ruxsati berilganini tekshiring va "Qayta urinish" ni bosing.'
+          );
           break;
         } catch (err) {
           lastErr = err;
-          if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+          if (
+            err &&
+            (err.name === 'NotAllowedError' ||
+              err.name === 'PermissionDeniedError' ||
+              (err.message && err.message.includes('vaqt tugadi')))
+          ) {
             throw err;
           }
         }
@@ -1878,15 +1914,26 @@
 
       state.cameraStream = stream;
       const video = $('cameraVideo');
+      video.muted = true;
+      video.playsInline = true;
+      video.setAttribute('playsinline', '');
+      video.setAttribute('autoplay', '');
+      video.setAttribute('muted', '');
       video.srcObject = stream;
-      await video.play();
 
-      // Kadr o'lchami tayyor bo'lishini kutish
+      try {
+        await withTimeout(video.play(), 4000, 'Video oqimini boshlab bo\'lmadi.');
+      } catch (_) {
+        // Ba'zi WebView'larda autoplay allaqachon boshlangan bo'ladi
+      }
+
+      // Kadr o'lchami tayyor bo'lishini tez kutish
       if (!video.videoWidth || !video.videoHeight) {
         await new Promise((resolve) => {
           const done = () => resolve();
           video.addEventListener('loadedmetadata', done, { once: true });
-          setTimeout(done, 1200);
+          video.addEventListener('canplay', done, { once: true });
+          setTimeout(done, 1500);
         });
       }
 
@@ -1898,6 +1945,9 @@
       $('cameraOverlayState').hidden = true;
       $('cameraLivePill').hidden = false;
       $('cameraCaptureBtn').disabled = false;
+
+      // Kamera muvaffaqiyatli ochilgandan keyingina GPS'ni fonda boshlash
+      state.cameraGpsPromise = requestCurrentGps(7000);
     } catch (err) {
       stopCameraStream();
       $('cameraOverlayState').hidden = true;
@@ -1933,7 +1983,7 @@
       const compressed = await compressVideoFrame(video);
       stopCameraStream();
 
-      const gps = await (state.cameraGpsPromise || requestCurrentGps(7500));
+      const gps = await (state.cameraGpsPromise || requestCurrentGps(6000));
       state.cameraGpsPromise = null;
 
       const dist =
