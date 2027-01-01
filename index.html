@@ -91,12 +91,24 @@
       <div class="schedule-bar" id="adminScheduleBar" hidden>
         <div class="schedule-item">
           <label for="workStartInput" class="schedule-label">Kelish</label>
-          <input type="time" id="workStartInput" class="schedule-input" value="08:45">
+          <input type="text" id="workStartInput" class="schedule-input tabular" inputmode="numeric" maxlength="5" placeholder="09:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="08:45" data-time-24h aria-label="Kelish vaqti (24 soatlik)">
+          <button type="button" class="time-inline-btn" data-open-time-picker="workStartInput" title="24 soatlik vaqt tanlash" aria-label="Kelish vaqtini tanlash">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M12 7v5l3 2"></path>
+            </svg>
+          </button>
         </div>
         <span class="schedule-arrow" aria-hidden="true">→</span>
         <div class="schedule-item">
           <label for="workEndInput" class="schedule-label">Ketish</label>
-          <input type="time" id="workEndInput" class="schedule-input" value="18:30">
+          <input type="text" id="workEndInput" class="schedule-input tabular" inputmode="numeric" maxlength="5" placeholder="18:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="18:30" data-time-24h aria-label="Ketish vaqti (24 soatlik)">
+          <button type="button" class="time-inline-btn" data-open-time-picker="workEndInput" title="24 soatlik vaqt tanlash" aria-label="Ketish vaqtini tanlash">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M12 7v5l3 2"></path>
+            </svg>
+          </button>
         </div>
         <button type="button" class="btn btn-primary btn-xs" id="saveScheduleBtn">Saqlash</button>
       </div>
@@ -1203,13 +1215,29 @@
           <div id="editLogTimesSection">
             <div class="grid-2">
               <div class="field-group">
-                <label for="editArrivalInput" class="field-label">Kelgan vaqt</label>
-                <input type="time" id="editArrivalInput" class="form-input tabular">
+                <label for="editArrivalInput" class="field-label">Kelgan vaqt (24s)</label>
+                <div class="time-24h-wrap">
+                  <input type="text" id="editArrivalInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="09:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="editArrivalInput" title="24 soatlik vaqt tanlash" aria-label="Kelgan vaqtni tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
                 <p class="field-hint" id="editArrivalCalcHint">Reja: 09:00</p>
               </div>
               <div class="field-group">
-                <label for="editDepartureInput" class="field-label">Ketgan vaqt</label>
-                <input type="time" id="editDepartureInput" class="form-input tabular">
+                <label for="editDepartureInput" class="field-label">Ketgan vaqt (24s)</label>
+                <div class="time-24h-wrap">
+                  <input type="text" id="editDepartureInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="18:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="editDepartureInput" title="24 soatlik vaqt tanlash" aria-label="Ketgan vaqtni tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
                 <p class="field-hint" id="editDepartureCalcHint">Reja: 18:00</p>
               </div>
             </div>
@@ -1489,12 +1517,28 @@
 
           <div class="grid-2">
             <div class="field-group">
-              <label for="exitStartTimeInput" class="field-label">Chiqish vaqti</label>
-              <input type="time" id="exitStartTimeInput" class="form-input tabular" required>
+              <label for="exitStartTimeInput" class="field-label">Chiqish vaqti (24s)</label>
+              <div class="time-24h-wrap">
+                <input type="text" id="exitStartTimeInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="13:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-time-24h required>
+                <button type="button" class="time-24h-btn" data-open-time-picker="exitStartTimeInput" title="24 soatlik vaqt tanlash" aria-label="Chiqish vaqtini tanlash">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <path d="M12 7v5l3 2"></path>
+                  </svg>
+                </button>
+              </div>
             </div>
             <div class="field-group">
-              <label for="exitReturnTimeInput" class="field-label">Qaytish vaqti</label>
-              <input type="time" id="exitReturnTimeInput" class="form-input tabular">
+              <label for="exitReturnTimeInput" class="field-label">Qaytish vaqti (24s)</label>
+              <div class="time-24h-wrap">
+                <input type="text" id="exitReturnTimeInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="14:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-time-24h>
+                <button type="button" class="time-24h-btn" data-open-time-picker="exitReturnTimeInput" title="24 soatlik vaqt tanlash" aria-label="Qaytish vaqtini tanlash">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <path d="M12 7v5l3 2"></path>
+                  </svg>
+                </button>
+              </div>
               <p class="field-hint">Hali qaytmagan bo'lsa bo'sh qoldiring</p>
             </div>
           </div>
@@ -1648,6 +1692,43 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" id="empDetailEditHrBtn">HR & Stavka tahrirlash</button>
         <button type="button" class="btn btn-primary" data-close-modal="empDetailModal">Yopish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- MODAL 12: 24-SOATLIK VAQT TANLASH OYNASI (AM/PM'SIZ)                 -->
+  <!-- ==================================================================== -->
+  <div class="modal-backdrop" id="timePickerModal" hidden>
+    <div class="modal-sheet modal-compact" role="dialog" aria-modal="true" aria-labelledby="timePickerModalTitle">
+      <div class="modal-header">
+        <h3 class="modal-title" id="timePickerModalTitle">Vaqtni tanlang (24 soat)</h3>
+        <button type="button" class="icon-btn" data-close-modal="timePickerModal" aria-label="Yopish">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="tp-preview">
+          <div class="tp-preview-time tabular" id="timePickerPreview">09:00</div>
+          <span class="badge badge-blue badge-xs">24 soatlik format</span>
+        </div>
+
+        <div class="tp-section-head">
+          <span class="tp-section-label">Soat (00 – 23)</span>
+        </div>
+        <div class="tp-grid-hours" id="timePickerHoursGrid"></div>
+
+        <div class="tp-section-head">
+          <span class="tp-section-label">Daqiqa (00 – 59)</span>
+          <div class="tp-stepper">
+            <button type="button" class="btn btn-secondary btn-xs" id="timePickerMinMinusBtn" aria-label="1 daqiqa kamaytirish">−1</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="timePickerMinPlusBtn" aria-label="1 daqiqa oshirish">+1</button>
+          </div>
+        </div>
+        <div class="tp-grid-mins" id="timePickerMinsGrid"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger-soft" id="timePickerClearBtn" hidden>Tozalash</button>
+        <button type="button" class="btn btn-secondary" data-close-modal="timePickerModal">Bekor</button>
+        <button type="button" class="btn btn-primary" id="timePickerApplyBtn">Tanlash</button>
       </div>
     </div>
   </div>

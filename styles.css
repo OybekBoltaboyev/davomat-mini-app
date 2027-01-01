@@ -365,11 +365,11 @@ a:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
-  padding: 4px 8px;
+  padding: 4px 6px 4px 8px;
   min-width: 0;
 }
 
@@ -377,20 +377,47 @@ a:hover {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .schedule-input {
   border: none;
   background: transparent;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   padding: 0;
-  width: auto;
-  min-width: 66px;
-  max-width: 96px;
-  text-align: right;
+  width: 46px;
+  min-width: 42px;
+  max-width: 50px;
+  text-align: center;
   outline: none;
+}
+
+.time-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.time-inline-btn:hover,
+.time-inline-btn:active {
+  background: var(--bg-subtle);
+  color: var(--primary);
+}
+
+.time-inline-btn svg {
+  width: 15px;
+  height: 15px;
 }
 
 .schedule-arrow {
@@ -2151,4 +2178,168 @@ a:hover {
 .time-strip.cols-3 {
   grid-template-columns: repeat(3, 1fr);
 }
+
+/* ============================================================================
+   24-soatlik Vaqt Kiritish va Tanlash Oynasi (AM/PM'siz)
+   ============================================================================ */
+
+.time-24h-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.time-24h-wrap > input[data-time-24h] {
+  padding-right: 36px;
+  letter-spacing: 0.03em;
+}
+
+.time-24h-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.time-24h-btn:hover,
+.time-24h-btn:active {
+  background: var(--bg-subtle);
+  color: var(--primary);
+}
+
+.time-24h-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+input[data-time-24h].is-invalid-time {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+.modal-sheet.modal-compact {
+  max-width: 390px;
+}
+
+.tp-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  margin-bottom: 14px;
+}
+
+.tp-preview-time {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--text-primary);
+  line-height: 1.1;
+}
+
+.tp-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  margin-top: 12px;
+}
+
+.tp-section-head:first-of-type {
+  margin-top: 0;
+}
+
+.tp-section-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.tp-stepper {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.tp-grid-hours {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+
+.tp-grid-mins {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.tp-btn {
+  height: 36px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.tp-btn:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+
+.tp-btn.is-active {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--text-inverse);
+}
+
+@media (max-width: 375px) {
+  .schedule-bar {
+    gap: 5px;
+  }
+  .schedule-item {
+    padding: 4px 4px 4px 6px;
+    gap: 2px;
+  }
+  .schedule-label {
+    font-size: 10.5px;
+  }
+  .schedule-input {
+    width: 42px;
+    min-width: 40px;
+    font-size: 12.5px;
+  }
+  .time-inline-btn {
+    width: 20px;
+    height: 20px;
+  }
+  .tp-grid-hours {
+    gap: 4px;
+  }
+  .tp-btn {
+    height: 34px;
+    font-size: 12.5px;
+  }
+}
+
 

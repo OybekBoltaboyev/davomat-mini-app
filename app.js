@@ -128,6 +128,9 @@
     inspectingEmployeeId: null,
     inviteModalData: null,
     pendingContextTgId: '',
+    timePickerTarget: null,
+    timePickerHour: 9,
+    timePickerMin: 0,
   };
 
   /**
@@ -3649,12 +3652,140 @@
     if (id === 'empDetailModal') {
       state.inspectingEmployeeId = null;
     }
+    if (id === 'timePickerModal') {
+      state.timePickerTarget = null;
+    }
     const el = $(id);
     if (el) {
       el.hidden = true;
       el.style.zIndex = '';
     }
     syncOpenModalBodyState();
+  }
+
+  function formatTime24Mask(raw) {
+    const cleaned = String(raw || '').replace(/[^\d:]/g, '');
+    if (!cleaned) return '';
+    if (cleaned.includes(':')) {
+      const parts = cleaned.split(':');
+      const hh = parts[0].replace(/\D/g, '').slice(0, 2);
+      const mm = parts.slice(1).join('').replace(/\D/g, '').slice(0, 2);
+      return `${hh}:${mm}`;
+    }
+    const digits = cleaned.replace(/\D/g, '').slice(0, 4);
+    if (digits.length <= 2) return digits;
+    return `${digits.slice(0, 2)}:${digits.slice(2)}`;
+  }
+
+  function normalizeTime24h(raw, allowEmpty = true) {
+    const s = String(raw || '').trim();
+    if (!s) return allowEmpty ? '' : null;
+
+    let hh = NaN;
+    let mm = NaN;
+
+    const colonMatch = s.match(/^(\d{1,2}):(\d{1,2})$/);
+    if (colonMatch) {
+      hh = Number(colonMatch[1]);
+      mm = Number(colonMatch[2]);
+    } else if (/^\d{1,2}$/.test(s)) {
+      hh = Number(s);
+      mm = 0;
+    } else if (/^\d{3}$/.test(s)) {
+      hh = Number(s.slice(0, 1));
+      mm = Number(s.slice(1, 3));
+    } else if (/^\d{4}$/.test(s)) {
+      hh = Number(s.slice(0, 2));
+      mm = Number(s.slice(2, 4));
+    } else {
+      return null;
+    }
+
+    if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+      return null;
+    }
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  }
+
+  function readAndValidateTimeInput(el, { allowEmpty = true, label = 'Vaqt' } = {}) {
+    if (!el) return allowEmpty ? '' : null;
+    const norm = normalizeTime24h(el.value, allowEmpty);
+    if (norm === null) {
+      el.classList.add('is-invalid-time');
+      el.focus();
+      showToast(`${label} 24 soatlik formatda bo'lishi kerak (masalan: 09:00 yoki 18:30)`, 'error');
+      return null;
+    }
+    el.classList.remove('is-invalid-time');
+    el.value = norm;
+    return norm;
+  }
+
+  function updateTimePickerPreview() {
+    const hh = String(state.timePickerHour).padStart(2, '0');
+    const mm = String(state.timePickerMin).padStart(2, '0');
+    $('timePickerPreview').textContent = `${hh}:${mm}`;
+
+    document.querySelectorAll('#timePickerHoursGrid .tp-btn').forEach((btn) => {
+      btn.classList.toggle('is-active', Number(btn.dataset.tpHour) === state.timePickerHour);
+    });
+    document.querySelectorAll('#timePickerMinsGrid .tp-btn').forEach((btn) => {
+      btn.classList.toggle('is-active', Number(btn.dataset.tpMin) === state.timePickerMin);
+    });
+  }
+
+  function renderTimePickerGrids() {
+    const hGrid = $('timePickerHoursGrid');
+    if (hGrid && !hGrid.childElementCount) {
+      let html = '';
+      for (let h = 0; h < 24; h++) {
+        const lbl = String(h).padStart(2, '0');
+        html += `<button type="button" class="tp-btn" data-tp-hour="${h}">${lbl}</button>`;
+      }
+      hGrid.innerHTML = html;
+    }
+    const mGrid = $('timePickerMinsGrid');
+    if (mGrid && !mGrid.childElementCount) {
+      let html = '';
+      for (let m = 0; m < 60; m += 5) {
+        const lbl = String(m).padStart(2, '0');
+        html += `<button type="button" class="tp-btn" data-tp-min="${m}">${lbl}</button>`;
+      }
+      mGrid.innerHTML = html;
+    }
+  }
+
+  function openTimePickerModal(targetInput) {
+    if (!targetInput) return;
+    renderTimePickerGrids();
+    state.timePickerTarget = targetInput;
+
+    const current = normalizeTime24h(targetInput.value, false);
+    const fallback =
+      targetInput.id === 'workEndInput' || targetInput.id === 'editDepartureInput'
+        ? state.settings.work_end || '18:00'
+        : state.settings.work_start || '09:00';
+    const base = current || normalizeTime24h(fallback, false) || '09:00';
+    const [hh, mm] = base.split(':').map(Number);
+    state.timePickerHour = Number.isInteger(hh) ? hh : 9;
+    state.timePickerMin = Number.isInteger(mm) ? mm : 0;
+
+    let titleText = 'Vaqtni tanlang (24 soat)';
+    if (targetInput.id) {
+      const lbl = document.querySelector(`label[for="${targetInput.id}"]`);
+      if (lbl && lbl.textContent) {
+        titleText = `${lbl.textContent.replace(/\s*\(24s\)\s*/i, '').trim()} (24 soat)`;
+      }
+    } else if (targetInput.dataset && targetInput.dataset.batchArr !== undefined) {
+      titleText = 'Kelgan vaqt (24 soat)';
+    } else if (targetInput.dataset && targetInput.dataset.batchDep !== undefined) {
+      titleText = 'Ketgan vaqt (24 soat)';
+    }
+    $('timePickerModalTitle').textContent = titleText;
+    $('timePickerClearBtn').hidden = Boolean(targetInput.required);
+
+    updateTimePickerPreview();
+    openModal('timePickerModal');
   }
 
   function openSelfieInspectModal(logId, preferredKind = 'in') {
@@ -3802,8 +3933,24 @@
               </select>
             </div>
             <div class="batch-times" ${st !== 'Ishda' ? 'hidden' : ''}>
-              <input type="time" class="form-input tabular" data-batch-arr value="${escapeHtml(arr)}" style="min-height: 35px; padding: 5px 8px;">
-              <input type="time" class="form-input tabular" data-batch-dep value="${escapeHtml(dep)}" style="min-height: 35px; padding: 5px 8px;">
+              <div class="time-24h-wrap">
+                <input type="text" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="09:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-batch-arr data-time-24h value="${escapeHtml(arr)}" aria-label="Kelgan vaqt (24 soatlik)" style="min-height: 35px; padding: 5px 32px 5px 8px;">
+                <button type="button" class="time-24h-btn" data-open-time-picker-rel="prev" title="24 soatlik vaqt tanlash" aria-label="Kelgan vaqtni tanlash">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <path d="M12 7v5l3 2"></path>
+                  </svg>
+                </button>
+              </div>
+              <div class="time-24h-wrap">
+                <input type="text" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="18:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" data-batch-dep data-time-24h value="${escapeHtml(dep)}" aria-label="Ketgan vaqt (24 soatlik)" style="min-height: 35px; padding: 5px 32px 5px 8px;">
+                <button type="button" class="time-24h-btn" data-open-time-picker-rel="prev" title="24 soatlik vaqt tanlash" aria-label="Ketgan vaqtni tanlash">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <path d="M12 7v5l3 2"></path>
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
         `;
@@ -4058,7 +4205,95 @@
       }
     });
 
+    document.addEventListener('input', (e) => {
+      const target = /** @type {any} */ (e.target);
+      if (!target || typeof target.matches !== 'function' || !target.matches('[data-time-24h]')) return;
+      const masked = formatTime24Mask(target.value);
+      if (target.value !== masked) target.value = masked;
+      if (target.classList) target.classList.remove('is-invalid-time');
+      if (target.id === 'editArrivalInput' || target.id === 'editDepartureInput') {
+        updateLogEditCalcHints();
+      }
+    });
+
+    document.addEventListener('focusout', (e) => {
+      const target = /** @type {any} */ (e.target);
+      if (!target || typeof target.matches !== 'function' || !target.matches('[data-time-24h]')) return;
+      const norm = normalizeTime24h(target.value, true);
+      if (norm !== null) {
+        target.value = norm;
+        if (target.classList) target.classList.remove('is-invalid-time');
+        if (target.id === 'editArrivalInput' || target.id === 'editDepartureInput') {
+          updateLogEditCalcHints();
+        }
+      } else if (target.value.trim()) {
+        if (target.classList) target.classList.add('is-invalid-time');
+      }
+    });
+
+    $('timePickerHoursGrid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-tp-hour]');
+      if (!btn) return;
+      state.timePickerHour = Number(btn.dataset.tpHour);
+      updateTimePickerPreview();
+    });
+
+    $('timePickerMinsGrid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-tp-min]');
+      if (!btn) return;
+      state.timePickerMin = Number(btn.dataset.tpMin);
+      updateTimePickerPreview();
+    });
+
+    $('timePickerMinMinusBtn').addEventListener('click', () => {
+      state.timePickerMin = (state.timePickerMin + 59) % 60;
+      updateTimePickerPreview();
+    });
+
+    $('timePickerMinPlusBtn').addEventListener('click', () => {
+      state.timePickerMin = (state.timePickerMin + 1) % 60;
+      updateTimePickerPreview();
+    });
+
+    $('timePickerClearBtn').addEventListener('click', () => {
+      const target = state.timePickerTarget;
+      if (target) {
+        target.value = '';
+        target.classList.remove('is-invalid-time');
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      closeModal('timePickerModal');
+    });
+
+    $('timePickerApplyBtn').addEventListener('click', () => {
+      const target = state.timePickerTarget;
+      if (target) {
+        const hh = String(state.timePickerHour).padStart(2, '0');
+        const mm = String(state.timePickerMin).padStart(2, '0');
+        target.value = `${hh}:${mm}`;
+        target.classList.remove('is-invalid-time');
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      closeModal('timePickerModal');
+    });
+
     document.addEventListener('click', async (e) => {
+      const tpBtn = e.target.closest('[data-open-time-picker]');
+      if (tpBtn) {
+        const targetEl = $(tpBtn.dataset.openTimePicker);
+        if (targetEl) openTimePickerModal(targetEl);
+        return;
+      }
+      const tpRelBtn = e.target.closest('[data-open-time-picker-rel]');
+      if (tpRelBtn) {
+        const prev = tpRelBtn.previousElementSibling;
+        if (prev && typeof prev.matches === 'function' && prev.matches('[data-time-24h]')) {
+          openTimePickerModal(prev);
+        }
+        return;
+      }
       const closeBtn = e.target.closest('[data-close-modal]');
       if (closeBtn) {
         closeModal(closeBtn.dataset.closeModal);
@@ -4215,10 +4450,14 @@
     $('empOpenPinModalBtn').addEventListener('click', openProfileModal);
 
     $('saveScheduleBtn').addEventListener('click', async () => {
+      const workStart = readAndValidateTimeInput($('workStartInput'), { allowEmpty: false, label: 'Kelish vaqti' });
+      if (workStart === null) return;
+      const workEnd = readAndValidateTimeInput($('workEndInput'), { allowEmpty: false, label: 'Ketish vaqti' });
+      if (workEnd === null) return;
       try {
         await state.adapter.saveSettings(state.sessionToken, {
-          work_start: $('workStartInput').value,
-          work_end: $('workEndInput').value,
+          work_start: workStart,
+          work_end: workEnd,
           audit_reason: 'Ish boshlanish/tugash vaqti yangilandi',
         });
         await refreshWorkspaceData();
@@ -4856,13 +5095,24 @@
 
     $('logEditForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const statusVal = $('editLogStatusSelect').value;
+      let arrVal = '';
+      let depVal = '';
+      if (statusVal === 'Ishda') {
+        const checkedArr = readAndValidateTimeInput($('editArrivalInput'), { allowEmpty: true, label: 'Kelgan vaqt' });
+        if (checkedArr === null) return;
+        const checkedDep = readAndValidateTimeInput($('editDepartureInput'), { allowEmpty: true, label: 'Ketgan vaqt' });
+        if (checkedDep === null) return;
+        arrVal = checkedArr;
+        depVal = checkedDep;
+      }
       try {
         await state.adapter.upsertLog(state.sessionToken, {
           user_id: $('editLogUserSelect').value,
           work_date: $('editLogDateInput').value,
-          status: $('editLogStatusSelect').value,
-          arrival_time: $('editArrivalInput').value,
-          departure_time: $('editDepartureInput').value,
+          status: statusVal,
+          arrival_time: arrVal,
+          departure_time: depVal,
           hourly_rate_snapshot: $('editHourlySnapInput').value,
           standard_hours_snapshot: $('editStdHoursSnapInput').value,
           overtime_multiplier_snapshot: $('editOtMultSnapInput').value,
@@ -4915,11 +5165,21 @@
     $('saveBatchBtn').addEventListener('click', async () => {
       const date = state.dailyDate || state.serverDate;
       const entries = [];
+      let valid = true;
       document.querySelectorAll('#batchRowsContainer .batch-row').forEach((row) => {
+        if (!valid) return;
         const uid = row.dataset.batchUser;
         const st = row.querySelector('[data-batch-status]').value;
-        const arr = row.querySelector('[data-batch-arr]').value;
-        const dep = row.querySelector('[data-batch-dep]').value;
+        let arr = '';
+        let dep = '';
+        if (st === 'Ishda') {
+          const checkedArr = readAndValidateTimeInput(row.querySelector('[data-batch-arr]'), { allowEmpty: true, label: 'Kelgan vaqt' });
+          if (checkedArr === null) { valid = false; return; }
+          const checkedDep = readAndValidateTimeInput(row.querySelector('[data-batch-dep]'), { allowEmpty: true, label: 'Ketgan vaqt' });
+          if (checkedDep === null) { valid = false; return; }
+          arr = checkedArr;
+          dep = checkedDep;
+        }
         entries.push({
           user_id: uid,
           work_date: date,
@@ -4929,6 +5189,7 @@
           audit_reason: 'Jamoaviy belgilash orqali saqlandi',
         });
       });
+      if (!valid) return;
 
       const btn = $('saveBatchBtn');
       btn.disabled = true;
@@ -4997,13 +5258,17 @@
     // Modal: Shift Exit CRUD
     $('shiftExitForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const exitTime = readAndValidateTimeInput($('exitStartTimeInput'), { allowEmpty: false, label: 'Chiqish vaqti' });
+      if (exitTime === null) return;
+      const returnTime = readAndValidateTimeInput($('exitReturnTimeInput'), { allowEmpty: true, label: 'Qaytish vaqti' });
+      if (returnTime === null) return;
       try {
         await state.adapter.saveShiftExit(state.sessionToken, {
           id: state.editingExitId || '',
           user_id: $('exitUserSelect').value,
           work_date: $('exitDateInput').value,
-          exit_time: $('exitStartTimeInput').value,
-          return_time: $('exitReturnTimeInput').value,
+          exit_time: exitTime,
+          return_time: returnTime,
           reason: $('exitReasonInput').value.trim(),
           status: $('exitStatusSelect').value,
           is_paid: $('exitIsPaidToggle').checked,
