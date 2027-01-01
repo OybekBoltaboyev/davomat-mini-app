@@ -2,10 +2,12 @@
 // Eski v1/v2 keshlarini avtomatik tozalaydi va doim serverdan yangi versiyani oladi;
 // faqat internet uzilgandagina oflayn zaxira keshidan foydalanadi.
 
-const CACHE_NAME = 'davomat-nazorati-v3.5';
+const CACHE_NAME = 'davomat-nazorati-v4.0';
 const SHELL_ASSETS = [
   './',
   './styles.css',
+  './payroll.js',
+  './realtime.js',
   './app.js',
   './icon.svg',
   './manifest.json',

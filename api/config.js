@@ -80,7 +80,7 @@ module.exports = (req, res) => {
 
   res.status(200).json({
     ok: true,
-    version: '3.0.0',
+    version: '4.0.0',
     configured: Boolean(supabaseUrl && supabaseAnonKey),
     supabaseUrl,
     supabaseAnonKey,

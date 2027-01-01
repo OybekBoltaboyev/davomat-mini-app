@@ -1,0 +1,21 @@
+name: Supabase Free-Tier Anti-Pause Keepalive
+
+on:
+  schedule:
+    # Har kuni soat 08:15 (Asia/Tashkent, UTC+5 => 03:15 UTC) da minimal DB so'rov yuboradi
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /api/health endpoint
+        env:
+          HEALTH_URL: ${{ vars.APP_HEALTH_URL || 'https://davomat-mini-app-davomat-mini-app.vercel.app/api/health' }}
+        run: |
+          echo "Checking health endpoint: $HEALTH_URL"
+          BODY=$(curl -fsSL --max-time 15 "$HEALTH_URL")
+          echo "Response: $BODY"
+          echo "$BODY" | grep -q '"ok":true'

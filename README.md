@@ -1,56 +1,47 @@
-# Davomat Nazorati v3 — Telegram ID Auth, Selfi va GPS (Mini App + Veb)
+# Davomat Nazorati v4 — Ish Haqi (Payroll), HR Katalog, Audit va Realtime Mini App
 
-Telegram Mini App va oddiy veb-brauzerda birdek ishlaydigan kundalik davomat, old kamera selfi, server vaqti, GPS geofencing va jarima/jazo nazorati tizimi.
+Telegram Mini App va veb-brauzerda birdek ishlaydigan, **Supabase (Free)**, **GitHub (Free)** va **Vercel (Hobby)** ustiga qurilgan shaffof ish haqi hisob-kitobi, HR xodimlar katalogi, old kamera selfi + GPS davomat va jonli (Realtime) boshqaruv tizimi.
 
-## Nimalar yangilandi (Noldan qayta qurilgan v3)
-- **To'liq Telegram ID Avtorizatsiya tizimi**:
-  - **Telegram Mini App ichida**: `initData` orqali avtomatik kirish + kriptografik **HMAC-SHA256** imzo tekshiruvi.
-  - **Kompyuter / telefon brauzerida**: **Telegram ID + PIN/Parol** (bcrypt hash va 5 marta xatodan keyin vaqtinchalik bloklash himoyasi bilan) orqali kirish.
-  - **Birinchi Administratorni sozlash oynasi (Bootstrap Wizard)**: SQL yozmasdan, sayt yoki bot ochildi deguncha birinchi admin o'z Telegram ID, PIN va Bot Tokenini ulab oladi.
-  - **Xodimlarni Telegram ID ga bog'lashning 3 usuli**:
-    1. Admin xodim uchun **6-xonali kod** yaratadi → xodim kodni kiritib 2 soniyada profiliga ulanadi.
-    2. Xodim **"So'rov yuborish"** bosadi → Admin uni 1 tugma bilan mavjud xodimga (masalan, `Azizbek`) biriktiradi.
-    3. Admin xodim kartasiga Telegram ID raqamini to'g'ridan-to'g'ri kiritadi.
-- **CORS xatolarisiz xavfsiz Supabase RPC arxitekturasi**: Maxsus HTTP headerlar olib tashlandi; barcha jadvallar tashqi so'rovlardan yopilib, 256-bit sessiya tokeni orqali himoyalandi.
-- **Eski kesh qolib ketmasligi**: `vercel.json` va `sw.js` (v3 Network-First) doim eng yangi versiyani yuklaydi.
+## v4 asosiy imkoniyatlari
+
+1. **Shaffof ish haqi hisob-kitobi (Xodim va Admin ko'rinishida)**:
+   - **Me'yoriy soat haqi**: Xodimning kunlik smena me'yori (masalan, `8s` yoki `9s`) doirasidagi sof soatlar `1.0x * hourly_rate_uzs` stavkada hisoblanadi.
+   - **Qo'shimcha ish vaqti (Overtime)**: Kunlik me'yordan ortiq tasdiqlangan soatlar `overtime_multiplier * hourly_rate_uzs` (standart `1.0x`, admin tomonidan tahrirlanadi) stavkada hisoblanadi.
+   - **Smena ichidagi ruxsatli chiqishlar (`shift_exits`)**: To'lanmaydigan chiqishlar (`is_paid = false`) smenani bo'lib yubormasdan umumiy davomiylikdan avtomatik chegiriladi; to'lanadigan chiqishlar (`is_paid = true`, tasdiqlangan) ishlangan soat tarkibida qoladi va smena jurnalida ko'rinadi.
+   - **Qo'shimcha vazifa mukofotlari (`task_rewards`)**, **Bonuslar va Jarimalar (`payroll_adjustments`)**: Alohida qatorlarda ko'rsatiladi va yakuniy to'lanadigan sof maoshga (`UZS`) qo'shiladi / ayriladi.
+2. **Xodimlar katalogi va HR profili**:
+   - Lavozim, telefon, Telegram ID va username, ishga kirgan sana, soatlik stavka (`UZS`), kunlik me'yor, overtime koeffitsiyenti, karta/to'lov eslatmasi (xodimga `•••• 1234` ko'rinishida niqoblanadi), favqulodda aloqa va faoliyat holati (`active` / `inactive` arxivlash — tarixiy davomat va maosh yozuvlarini yo'qotmasdan).
+3. **To'liq Admin CRUD, Xavfsizlik va Audit Jurnali (`audit_logs`)**:
+   - Admin tomonidan kiritilgan har bir tahrir (vaqt, stavka, chiqish, mukofot, jarima yoki davr holati) eski/yangi qiymati va sababi bilan `audit_logs` jadvalida muhrlanadi.
+   - Qat'iy **Supabase RLS** (`anon`/`authenticated` rollarga PII jadvallar yopiq) + kriptografik **Telegram `initData` (HMAC-SHA256)** + 256-bit sessiya tekshiruvi.
+4. **Supabase Realtime (Qayta yuklashsiz jonli yangilanish)**:
+   - WebSocket (`postgres_changes` -> `public.realtime_events`) orqali har qanday kelish/ketish, vaqtincha chiqish yoki admin tahriri ochiq turgan barcha ekranlarda darhol aks etadi.
+   - Mobil Telegram WebView hayot sikli (`visibilitychange`, `activated`, `online`) hodisalarida kanal avtomatik qayta ulanadi.
+5. **Free-Tier himoyalari va maosh kafolatlari**:
+   - **Stavka snapshoti va Davr qulfi (`pay_periods`)**: Har bir smenaga o'sha kundagi stavka/me'yor/koeffitsiyent muhrlanadi; Admin oyni `LOCKED` yoki `PAID` deb qulflaganda o'tgan davr maoshlari o'zgarib ketmaydi.
+   - **UTF-8 BOM (`\uFEFF`) Payroll CSV eksporti**: O'zbek lotin harflari (`Ş, Ç, Ö, Ğ`) Excel va Google Sheets'da buzilmasdan ochiladi.
+   - **`Asia/Tashkent` (`UTC+5`)**, yopilmagan smenalarni yakuniy to'lovga qo'shmaslik, `>14` soatlik smenalarni bayroqlash va idempotent kirish/chiqish.
+   - **`/api/health`** endpointi va [`.github/workflows/supabase-keepalive.yml`](.github/workflows/supabase-keepalive.yml) kunlik ping — Supabase Free loyihasi ta'til kunlari uyquga ketib qolmasligi uchun.
 
 ---
 
-## Veb-saytlarning o'zida ulash yo'riqnomasi (Terminalsiz)
+## Lokal tekshirish va Build (`npm run build`)
 
-### 1-qadam: Supabase veb-saytida bazani tayyorlash (`supabase.com`)
-1. [supabase.com/dashboard](https://supabase.com/dashboard) saytiga kiring va loyihangizni oching.
-2. Chap menyudan **SQL Editor** bo'limini bosing → **+ New query** tugmasini bosing.
-3. Loyiha ichidagi `supabase/schema.sql` faylini ochib, ichidagi **barcha matnni** nusxalang va SQL Editor oynasiga joylashtiring.
-4. Pastki o'ng burchakdagi yashil **Run** tugmasini bosing (`Success. No rows returned` chiqsa — baza va `selfies` xotirasi 100% tayyor).
+```bash
+npm install
+npm run build
+```
 
-### 2-qadam: GitHub veb-saytiga yangi fayllarni yuklash (`github.com`)
-1. Kompyuteringizda `davomat-mini-app.zip` arxivini bo'sh papkaga oching (ichida `index.html`, `app.js`, `styles.css`, `vercel.json`, `api/`, `supabase/` ko'rinib turadi).
-2. [github.com](https://github.com) dagi repozitoriyangizni oching.
-   - **Muhim**: Agar repozitoriyada eski `davomat-mini-app/` ichma-ich papkasi bo'lsa, chalkashmaslik uchun yangi toza repozitoriya oching yoki fayllarni to'g'ridan-to'g'ri repozitoriya **ildiziga (root)** yuklang (`index.html` va `api` papkasi birinchi sahifada ko'rinib tursin).
-3. **Add file → Upload files** tugmasini bosing, ochilgan ZIP ichidagi barcha fayl va papkalarni (`Ctrl + A`) tortib tashlang va **Commit changes** tugmasini bosing.
+`npm run build` quyidagilarni bajaradi:
+1. TypeScript (`tsc --noEmit`, `checkJs: true`) orqali barcha frontend va serverless API fayllarni tekshiradi.
+2. `index.html` ↔ `app.js` DOM ID bog'lanishlarini va `app.js` ↔ `supabase/schema.sql` RPC imzolarini solishtiradi.
+3. `payroll.js` hisob-kitob va UTF-8 BOM CSV unit-testlarini ishga tushiradi.
+4. Tayyor statik fayllarni `public/` papkasiga yig'adi (Vercel `outputDirectory: "public"` uchun).
 
-### 3-qadam: Vercel va Supabase'ni saytning o'zida ulash (`vercel.com`)
-1. [vercel.com/dashboard](https://vercel.com/dashboard) saytida loyihangizni oching (yoki yangi repo bo'lsa **Add New... → Project → Import** qiling).
-2. **Settings → General → Root Directory** bo'limi bo'sh (`./`) ekanligini tekshiring (`index.html` turgan joy).
-3. Yuqori menyudan **Storage** (yoki **Integrations**) bo'limiga o'ting → **Connect Store / Browse Marketplace → Supabase** ni tanlang va Supabase loyihangizga **Connect** bosing.
-   - Bu amal `SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_URL` va `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` o'zgaruvchilarini Vercel'ga avtomatik yozadi. Kod barcha nom variantlarini o'zi taniydi!
-4. Yuqoridagi **Deployments** bo'limiga o'ting → eng oxirgi deploy yonidagi `•••` menyusidan **Redeploy** tugmasini bosing (yangi o'zgaruvchilar kuchga kirishi uchun).
-5. Tekshirish: brauzerda `https://SIZNING-SAYTINGIZ.vercel.app/api/config` manzilini oching — `"configured": true` chiqadi.
+---
 
-### 4-qadam: Telegram botga ulash (`@BotFather`)
-1. Telegram'da **@BotFather** ga kiring:
-   - Agar botingiz bo'lmasa `/newbot` orqali yarating va berilgan **HTTP API Token** (`123456789:ABC...`) ni nusxalab oling.
-2. `/mybots` → botingizni tanlang → **Bot Settings → Menu Button → Configure menu button**:
-   - Vercel manzilingizni yuboring (`https://SIZNING-SAYTINGIZ.vercel.app`) va tugma nomini yozing (masalan: `Davomat`).
-3. Xohlasangiz **Bot Settings → Configure Mini App → Enable Mini App** bo'limiga ham xuddi shu Vercel URL manzilini kiriting.
+## Sozlash va ulash qadamlari
 
-### 5-qadam: Ilovaning o'zida Birinchi Adminni faollashtirish
-1. Endi ilovani **Telegram botingiz ichidan** (yoki brauzerda Vercel manzilingizdan) oching.
-2. Ekranda avtomatik ravishda **"Birinchi Administratorni sozlash"** oynasi chiqadi:
-   - Ro'yxatdan o'z ismingizni tanlang (masalan, `Otabek` yoki `Oybek`).
-   - Telegram ichida ochgan bo'lsangiz, **Telegram ID** raqamingiz o'zi yozilgan bo'ladi (brauzerda ochsangiz `@userinfobot` bergan ID raqamni yozasiz).
-   - O'zingizga **PIN-parol** (masalan, 4–6 xonali) o'rnating — bu kompyuter brauzeridan ham kira olishingiz uchun kerak.
-   - `@BotFather` bergan **Bot Token**ni kiriting (shunda kriptografik HMAC-SHA256 himoyasi darhol yonadi).
-   - **"Administrator sifatida faollashtirish"** tugmasini bosing — tayyor!
-3. Qolgan 12 nafar jamoa a'zosini ulash uchun Admin panel → **Jamoa** bo'limiga kiring va har bir xodim yonidagi **"6-xonali kod"** tugmasini bosib, kodni xodimga yuboring (yoki ularning Telegram ID raqamini yozib qo'ying).
+1. **Supabase**: SQL Editor'da [`supabase/schema.sql`](supabase/schema.sql) skriptini ishga tushiring (`selfies` bucket, RLS, Realtime triggerlar va RPC funksiyalar avtomatik yaratiladi).
+2. **Vercel**: Root Directory `./` (ildiz) bo'lsin. `SUPABASE_URL` va `SUPABASE_PUBLISHABLE_KEY` (yoki `SUPABASE_ANON_KEY`) muhit o'zgaruvchilarini ulang.
+3. **Keepalive (ixtiyoriy)**: GitHub repozitoriyasining **Settings → Variables → Actions** bo'limiga `APP_HEALTH_URL` (`https://SIZNING-ILOVANGIZ.vercel.app/api/health`) qo'shsangiz, GitHub Actions har kuni Supabase bazasini uyg'oq tutadi.

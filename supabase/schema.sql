@@ -1,23 +1,24 @@
 -- ============================================================================
--- Davomat Nazorati — Supabase (PostgreSQL + Telegram ID Auth + Storage) SQL
+-- Davomat Nazorati v4 — Ish haqi (Payroll), HR Profil, Audit va Realtime SQL
 -- ============================================================================
--- Qanday ishga tushiriladi:
---   1. Supabase Dashboard (supabase.com/dashboard) -> loyihangizni oching.
---   2. Chap menyudan "SQL Editor" -> "+ New query" tugmasini bosing.
---   3. Ushbu fayl ichidagi BARCHA kodni nusxalab joylashtiring va "Run" bosing.
---
--- Eslatma: Skript to'liq idempotent — yangi bazada ham, oldingi versiya
--- o'rnatilgan bazada ham ma'lumotlarni buzmasdan xavfsiz ishlaydi.
+-- Xususiyatlar:
+--   1. Clean v4 Payroll & Attendance Reset (app_secrets, settings, users va
+--      faol app_sessions saqlangan holda davomat/maosh jadvallari toza v4 ga o'tadi).
+--   2. Soatlik stavka, me'yoriy kunlik soat, overtime koeffitsiyenti,
+--      vaqtinchalik chiqishlar (paid/unpaid exits), vazifa mukofotlari (task_rewards),
+--      bonus va jarimalar (payroll_adjustments) hamda davr qulflash (pay_periods).
+--   3. Har bir admin tahriri uchun shaffof audit_logs tarixi.
+--   4. Qat'iy RLS + kriptografik Telegram HMAC-SHA256 + 256-bit sessiya himoyasi.
+--   5. Supabase Realtime (supabase_realtime publication) uchun PII-siz signal jadvali.
 -- ============================================================================
 
--- 1. Kriptografiya kengaytmasi (HMAC-SHA256, bcrypt PIN hash, 256-bit token)
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
 -- ============================================================================
--- 2. JADVALLAR (Tables)
+-- 1. SAQLANUVCHI KONFIGURATSIYA VA FOYDALANUVCHI JADVALLARI (Auth + HR)
 -- ============================================================================
 
--- 2.1. Maxfiy kalitlar jadvali (Telegram Bot Token shu yerda xavfsiz saqlanadi)
+-- 1.1. Maxfiy kalitlar (Telegram Bot Token)
 CREATE TABLE IF NOT EXISTS public.app_secrets (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   telegram_bot_token text NOT NULL DEFAULT '',
@@ -28,11 +29,11 @@ INSERT INTO public.app_secrets (id, telegram_bot_token)
 VALUES (1, '')
 ON CONFLICT (id) DO NOTHING;
 
--- 2.2. Tizim sozlamalari (ish vaqti, vaqt zonasi, GPS geofencing, admin ID'lar)
+-- 1.2. Tizim va ishxona sozlamalari
 CREATE TABLE IF NOT EXISTS public.settings (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-  work_start text NOT NULL DEFAULT '08:45',
-  work_end text NOT NULL DEFAULT '18:30',
+  work_start text NOT NULL DEFAULT '09:00',
+  work_end text NOT NULL DEFAULT '18:00',
   timezone text NOT NULL DEFAULT 'Asia/Tashkent',
   office_name text NOT NULL DEFAULT 'Asosiy ishxona',
   office_lat double precision NOT NULL DEFAULT 41.311081,
@@ -41,20 +42,30 @@ CREATE TABLE IF NOT EXISTS public.settings (
   require_gps boolean NOT NULL DEFAULT false,
   auto_approve_users boolean NOT NULL DEFAULT false,
   admin_telegram_ids bigint[] NOT NULL DEFAULT '{}'::bigint[],
+  default_hourly_rate_uzs bigint NOT NULL DEFAULT 25000 CHECK (default_hourly_rate_uzs >= 0),
+  default_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00 CHECK (default_daily_hours > 0 AND default_daily_hours <= 24),
+  default_overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00 CHECK (default_overtime_multiplier >= 0 AND default_overtime_multiplier <= 5),
+  max_shift_hours numeric(4,2) NOT NULL DEFAULT 14.00 CHECK (max_shift_hours >= 1 AND max_shift_hours <= 24),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_hourly_rate_uzs bigint NOT NULL DEFAULT 25000;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS max_shift_hours numeric(4,2) NOT NULL DEFAULT 14.00;
+
 INSERT INTO public.settings (
   id, work_start, work_end, timezone, office_name, office_lat, office_lng,
-  geofence_radius_m, require_gps, auto_approve_users, admin_telegram_ids
+  geofence_radius_m, require_gps, auto_approve_users, admin_telegram_ids,
+  default_hourly_rate_uzs, default_daily_hours, default_overtime_multiplier, max_shift_hours
 )
 VALUES (
-  1, '08:45', '18:30', 'Asia/Tashkent', 'Asosiy ishxona', 41.311081, 69.240562,
-  100, false, false, '{}'::bigint[]
+  1, '09:00', '18:00', 'Asia/Tashkent', 'Asosiy ishxona', 41.311081, 69.240562,
+  100, false, false, '{}'::bigint[], 25000, 9.00, 1.00, 14.00
 )
 ON CONFLICT (id) DO NOTHING;
 
--- 2.3. Foydalanuvchilar (Xodimlar va Administratorlar — Telegram ID RBAC)
+-- 1.3. Xodimlar va HR profillar jadvali
 CREATE TABLE IF NOT EXISTS public.users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   telegram_id bigint UNIQUE,
@@ -62,6 +73,16 @@ CREATE TABLE IF NOT EXISTS public.users (
   telegram_photo_url text NOT NULL DEFAULT '',
   full_name text NOT NULL,
   role text NOT NULL DEFAULT 'employee' CHECK (role IN ('admin', 'employee')),
+  position_title text NOT NULL DEFAULT 'Xodim',
+  phone text NOT NULL DEFAULT '',
+  hire_date date,
+  hourly_rate_uzs bigint NOT NULL DEFAULT 25000 CHECK (hourly_rate_uzs >= 0),
+  standard_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00 CHECK (standard_daily_hours > 0 AND standard_daily_hours <= 24),
+  overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00 CHECK (overtime_multiplier >= 0 AND overtime_multiplier <= 5),
+  payment_notes text NOT NULL DEFAULT '',
+  emergency_contact text NOT NULL DEFAULT '',
+  employment_status text NOT NULL DEFAULT 'active' CHECK (employment_status IN ('active', 'inactive')),
+  hr_notes text NOT NULL DEFAULT '',
   pin_hash text,
   invite_code text,
   invite_expires_at timestamptz,
@@ -70,31 +91,50 @@ CREATE TABLE IF NOT EXISTS public.users (
   is_active boolean NOT NULL DEFAULT true,
   is_approved boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
   last_login_at timestamptz
 );
 
--- Oldingi versiyadan migratsiya uchun yangi ustunlarni xavfsiz qo'shish
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS telegram_photo_url text NOT NULL DEFAULT '';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS position_title text NOT NULL DEFAULT 'Xodim';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT '';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS hire_date date;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS hourly_rate_uzs bigint NOT NULL DEFAULT 25000;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS standard_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS payment_notes text NOT NULL DEFAULT '';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS emergency_contact text NOT NULL DEFAULT '';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS employment_status text NOT NULL DEFAULT 'active';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS hr_notes text NOT NULL DEFAULT '';
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS pin_hash text;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS invite_code text;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS invite_expires_at timestamptz;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS failed_pin_attempts integer NOT NULL DEFAULT 0;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS pin_locked_until timestamptz;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
+UPDATE public.users
+SET employment_status = CASE WHEN is_active THEN 'active' ELSE 'inactive' END
+WHERE employment_status IS DISTINCT FROM (CASE WHEN is_active THEN 'active' ELSE 'inactive' END);
+
+UPDATE public.users
+SET position_title = 'Administrator'
+WHERE role = 'admin' AND position_title = 'Xodim';
 
 CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON public.users (telegram_id);
 CREATE INDEX IF NOT EXISTS idx_users_role_active ON public.users (role, is_active);
+CREATE INDEX IF NOT EXISTS idx_users_employment_status ON public.users (employment_status);
 CREATE INDEX IF NOT EXISTS idx_users_invite_code ON public.users (invite_code) WHERE invite_code IS NOT NULL;
 
--- Boshlang'ich 13 nafar jamoa a'zosini kiritish (faqat jadval bo'sh bo'lganda)
-INSERT INTO public.users (full_name, role, is_active, is_approved)
-SELECT seed.full_name, seed.role, true, true
+INSERT INTO public.users (full_name, role, position_title, is_active, is_approved)
+SELECT seed.full_name, seed.role, CASE WHEN seed.role = 'admin' THEN 'Administrator' ELSE 'Xodim' END, true, true
 FROM (
   VALUES
     ('Otabek',    'admin'),
     ('Azizbek',   'employee'),
     ('Ahrorbek',  'employee'),
     ('Ğofurjon',  'employee'),
-    ('Oybek',     'employee'),
+    ('Oybek',     'admin'),
     ('Muzaffar',  'employee'),
     ('Jörabek',   'employee'),
     ('Suhbatjon', 'employee'),
@@ -106,7 +146,7 @@ FROM (
 ) AS seed(full_name, role)
 WHERE NOT EXISTS (SELECT 1 FROM public.users LIMIT 1);
 
--- 2.4. Sessiyalar jadvali (CORS muammosiz kriptografik token avtorizatsiyasi)
+-- 1.4. Sessiyalar jadvali (256-bit token hash)
 CREATE TABLE IF NOT EXISTS public.app_sessions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   token_hash text NOT NULL UNIQUE,
@@ -123,8 +163,34 @@ CREATE TABLE IF NOT EXISTS public.app_sessions (
 CREATE INDEX IF NOT EXISTS idx_app_sessions_user_id ON public.app_sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_app_sessions_expires ON public.app_sessions (expires_at);
 
--- 2.5. Kunlik davomat, selfi, GPS/geofencing va jarima/jazo jadvali
-CREATE TABLE IF NOT EXISTS public.attendance_logs (
+-- ============================================================================
+-- 2. TOZA V4 DAVOMAT, ISH HAQI, RUXSATLAR, MUKOFOT, AUDIT VA REALTIME JADVALLARI
+-- ============================================================================
+
+DROP TABLE IF EXISTS public.shift_exits CASCADE;
+DROP TABLE IF EXISTS public.task_rewards CASCADE;
+DROP TABLE IF EXISTS public.payroll_adjustments CASCADE;
+DROP TABLE IF EXISTS public.pay_periods CASCADE;
+DROP TABLE IF EXISTS public.audit_logs CASCADE;
+DROP TABLE IF EXISTS public.realtime_events CASCADE;
+DROP TABLE IF EXISTS public.attendance_logs CASCADE;
+
+-- 2.1. Oylik hisob-kitob davrlari va Period Lock
+CREATE TABLE public.pay_periods (
+  period_key text PRIMARY KEY CHECK (period_key ~ '^\d{4}-\d{2}$'),
+  start_date date NOT NULL,
+  end_date date NOT NULL,
+  status text NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'LOCKED', 'PAID')),
+  locked_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  locked_at timestamptz,
+  paid_at timestamptz,
+  snapshot_totals jsonb,
+  note text NOT NULL DEFAULT '',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2.2. Kunlik smena va davomat yozuvlari (tarixiy stavka snapshot bilan)
+CREATE TABLE public.attendance_logs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
   work_date date NOT NULL,
@@ -155,25 +221,34 @@ CREATE TABLE IF NOT EXISTS public.attendance_logs (
   check_out_distance_meters integer CHECK (check_out_distance_meters IS NULL OR check_out_distance_meters >= 0),
   check_out_note text NOT NULL DEFAULT '',
 
-  -- Admin tekshiruvi (Selfi tasdiqlash / rad etish)
+  -- Rejadagi ish vaqti va o'sha kundagi stavka snapshotlari
+  scheduled_start text NOT NULL DEFAULT '09:00',
+  scheduled_end text NOT NULL DEFAULT '18:00',
+  hourly_rate_snapshot bigint NOT NULL DEFAULT 25000 CHECK (hourly_rate_snapshot >= 0),
+  standard_hours_snapshot numeric(4,2) NOT NULL DEFAULT 9.00 CHECK (standard_hours_snapshot > 0 AND standard_hours_snapshot <= 24),
+  overtime_multiplier_snapshot numeric(4,2) NOT NULL DEFAULT 1.00 CHECK (overtime_multiplier_snapshot >= 0 AND overtime_multiplier_snapshot <= 5),
+
+  -- Smena soatlari va ish haqi hisob-kitobi
+  gross_minutes integer NOT NULL DEFAULT 0 CHECK (gross_minutes >= 0),
+  unpaid_exit_minutes integer NOT NULL DEFAULT 0 CHECK (unpaid_exit_minutes >= 0),
+  paid_exit_minutes integer NOT NULL DEFAULT 0 CHECK (paid_exit_minutes >= 0),
+  net_worked_minutes integer NOT NULL DEFAULT 0 CHECK (net_worked_minutes >= 0),
+  regular_minutes integer NOT NULL DEFAULT 0 CHECK (regular_minutes >= 0),
+  overtime_minutes integer NOT NULL DEFAULT 0 CHECK (overtime_minutes >= 0),
+  overtime_approved boolean NOT NULL DEFAULT true,
+  regular_pay_uzs bigint NOT NULL DEFAULT 0 CHECK (regular_pay_uzs >= 0),
+  overtime_pay_uzs bigint NOT NULL DEFAULT 0 CHECK (overtime_pay_uzs >= 0),
+  is_open_shift boolean NOT NULL DEFAULT false,
+  flagged_long_shift boolean NOT NULL DEFAULT false,
+
+  -- Selfi tasdiqlash va izohlar
   verification_status text NOT NULL DEFAULT 'pending'
     CHECK (verification_status IN ('pending', 'approved', 'rejected', 'admin_entry')),
   verified_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
   verified_at timestamptz,
   rejection_reason text NOT NULL DEFAULT '',
-
-  -- Izoh va Jarima / Jazo nazorati
   note text NOT NULL DEFAULT '',
-  penalty_status text NOT NULL DEFAULT 'Yo''q'
-    CHECK (penalty_status IN ('Yo''q', 'Jarimaga tushdi', 'Qarz')),
-  penalty_reason text NOT NULL DEFAULT '',
-  punishment_status text NOT NULL DEFAULT 'Talab etilmaydi'
-    CHECK (punishment_status IN ('Talab etilmaydi', 'O''tamagan', 'O''tadi')),
   extra_note text NOT NULL DEFAULT '',
-
-  -- O'sha kundagi rejadagi ish vaqti
-  scheduled_start text NOT NULL DEFAULT '08:45',
-  scheduled_end text NOT NULL DEFAULT '18:30',
 
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -181,55 +256,247 @@ CREATE TABLE IF NOT EXISTS public.attendance_logs (
   CONSTRAINT attendance_logs_user_date_uniq UNIQUE (user_id, work_date)
 );
 
-ALTER TABLE public.attendance_logs ADD COLUMN IF NOT EXISTS early_arrival_minutes integer NOT NULL DEFAULT 0 CHECK (early_arrival_minutes >= 0);
-ALTER TABLE public.attendance_logs ADD COLUMN IF NOT EXISTS late_departure_minutes integer NOT NULL DEFAULT 0 CHECK (late_departure_minutes >= 0);
+CREATE INDEX idx_attendance_work_date ON public.attendance_logs (work_date DESC);
+CREATE INDEX idx_attendance_user_date ON public.attendance_logs (user_id, work_date DESC);
+CREATE INDEX idx_attendance_verification ON public.attendance_logs (verification_status);
+CREATE INDEX idx_attendance_open_flagged ON public.attendance_logs (is_open_shift, flagged_long_shift);
 
-CREATE INDEX IF NOT EXISTS idx_attendance_work_date ON public.attendance_logs (work_date DESC);
-CREATE INDEX IF NOT EXISTS idx_attendance_user_date ON public.attendance_logs (user_id, work_date DESC);
-CREATE INDEX IF NOT EXISTS idx_attendance_verification ON public.attendance_logs (verification_status);
+-- 2.3. Smena davomidagi vaqtinchalik chiqishlar (Approved Mid-Shift Exits)
+CREATE TABLE public.shift_exits (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  attendance_id uuid NOT NULL REFERENCES public.attendance_logs(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  work_date date NOT NULL,
+  exit_time text NOT NULL,
+  return_time text NOT NULL DEFAULT '',
+  duration_minutes integer NOT NULL DEFAULT 0 CHECK (duration_minutes >= 0),
+  reason text NOT NULL DEFAULT '',
+  is_paid boolean NOT NULL DEFAULT false,
+  status text NOT NULL DEFAULT 'approved' CHECK (status IN ('pending', 'approved', 'rejected')),
+  approved_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  approved_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_shift_exits_attendance ON public.shift_exits (attendance_id);
+CREATE INDEX idx_shift_exits_user_date ON public.shift_exits (user_id, work_date DESC);
+
+-- 2.4. Qo'shimcha vazifa mukofotlari (Extra Task Rewards)
+CREATE TABLE public.task_rewards (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  work_date date NOT NULL,
+  task_title text NOT NULL,
+  amount_uzs bigint NOT NULL CHECK (amount_uzs >= 0),
+  note text NOT NULL DEFAULT '',
+  approved_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_task_rewards_user_date ON public.task_rewards (user_id, work_date DESC);
+CREATE INDEX idx_task_rewards_date ON public.task_rewards (work_date DESC);
+
+-- 2.5. Bonuslar va Jarimalar (Penalties & Bonuses)
+CREATE TABLE public.payroll_adjustments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  work_date date NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('bonus', 'penalty')),
+  title text NOT NULL,
+  amount_uzs bigint NOT NULL CHECK (amount_uzs >= 0),
+  note text NOT NULL DEFAULT '',
+  approved_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_payroll_adj_user_date ON public.payroll_adjustments (user_id, work_date DESC);
+CREATE INDEX idx_payroll_adj_date ON public.payroll_adjustments (work_date DESC);
+
+-- 2.6. Audit jurnali (Barcha admin o'zgartirishlari shaffof tarixi)
+CREATE TABLE public.audit_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  actor_name text NOT NULL DEFAULT '',
+  target_user_id uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  target_table text NOT NULL,
+  record_id text NOT NULL,
+  action text NOT NULL,
+  old_value jsonb,
+  new_value jsonb,
+  reason text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_audit_logs_created ON public.audit_logs (created_at DESC);
+CREATE INDEX idx_audit_logs_target_user ON public.audit_logs (target_user_id, created_at DESC);
+
+-- 2.7. Realtime WebSocket signal jadvali (0 ta shaxsiy ma'lumot — faqat sinxronizatsiya signali)
+CREATE TABLE public.realtime_events (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  topic text NOT NULL,
+  target_user_id uuid,
+  work_date date,
+  action text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_realtime_events_created ON public.realtime_events (created_at DESC);
 
 -- ============================================================================
--- 3. JADVALLARNI TO'LIQ HIMOYALASH (RLS + To'g'ridan-to'g'ri kirishni yopish)
---    Barcha amallar faqat sessiya tokenini tekshiruvchi RPC orqali bajariladi.
+-- 3. QAT'IY RLS SIYOSATLARI VA SUPABASE REALTIME PUBLICATION
 -- ============================================================================
 
 ALTER TABLE public.app_secrets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.app_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.pay_periods ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.attendance_logs ENABLE ROW LEVEL SECURITY;
-
--- Oldingi versiyadan qolgan ochiq siyosat va funksiyalarni tozalash
-DROP POLICY IF EXISTS settings_select_policy ON public.settings;
-DROP POLICY IF EXISTS settings_admin_update_policy ON public.settings;
-DROP POLICY IF EXISTS settings_admin_insert_policy ON public.settings;
-DROP POLICY IF EXISTS users_select_policy ON public.users;
-DROP POLICY IF EXISTS users_admin_insert_policy ON public.users;
-DROP POLICY IF EXISTS users_admin_update_policy ON public.users;
-DROP POLICY IF EXISTS users_admin_delete_policy ON public.users;
-DROP POLICY IF EXISTS attendance_select_policy ON public.attendance_logs;
-DROP POLICY IF EXISTS attendance_admin_insert_policy ON public.attendance_logs;
-DROP POLICY IF EXISTS attendance_admin_update_policy ON public.attendance_logs;
-DROP POLICY IF EXISTS attendance_admin_delete_policy ON public.attendance_logs;
-
-DROP FUNCTION IF EXISTS public.sync_telegram_user(text, text, text, boolean);
-DROP FUNCTION IF EXISTS public.employee_submit_check(text, text, double precision, double precision, text);
-DROP FUNCTION IF EXISTS public.current_telegram_id();
-DROP FUNCTION IF EXISTS public.is_admin();
+ALTER TABLE public.shift_exits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.task_rewards ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.payroll_adjustments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.realtime_events ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE
   public.app_secrets,
   public.app_sessions,
   public.settings,
   public.users,
-  public.attendance_logs
+  public.pay_periods,
+  public.attendance_logs,
+  public.shift_exits,
+  public.task_rewards,
+  public.payroll_adjustments,
+  public.audit_logs,
+  public.realtime_events
 FROM PUBLIC, anon, authenticated;
 
+-- Barcha ichki jadvallarga to'g'ridan-to'g'ri PostgREST kirishini yopuvchi aniq RLS siyosatlar
+DROP POLICY IF EXISTS deny_direct_app_secrets ON public.app_secrets;
+CREATE POLICY deny_direct_app_secrets ON public.app_secrets FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_app_sessions ON public.app_sessions;
+CREATE POLICY deny_direct_app_sessions ON public.app_sessions FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_settings ON public.settings;
+CREATE POLICY deny_direct_settings ON public.settings FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_users ON public.users;
+CREATE POLICY deny_direct_users ON public.users FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_pay_periods ON public.pay_periods;
+CREATE POLICY deny_direct_pay_periods ON public.pay_periods FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_attendance_logs ON public.attendance_logs;
+CREATE POLICY deny_direct_attendance_logs ON public.attendance_logs FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_shift_exits ON public.shift_exits;
+CREATE POLICY deny_direct_shift_exits ON public.shift_exits FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_task_rewards ON public.task_rewards;
+CREATE POLICY deny_direct_task_rewards ON public.task_rewards FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_payroll_adjustments ON public.payroll_adjustments;
+CREATE POLICY deny_direct_payroll_adjustments ON public.payroll_adjustments FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_audit_logs ON public.audit_logs;
+CREATE POLICY deny_direct_audit_logs ON public.audit_logs FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+-- Realtime signal jadvali uchun faqat o'qish ruxsati (yozish faqat ichki trigger orqali)
+GRANT SELECT ON TABLE public.realtime_events TO anon, authenticated;
+DROP POLICY IF EXISTS allow_read_realtime_events ON public.realtime_events;
+CREATE POLICY allow_read_realtime_events ON public.realtime_events
+  FOR SELECT TO anon, authenticated USING (true);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'realtime_events'
+    ) THEN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.realtime_events;
+    END IF;
+  END IF;
+END;
+$$;
+
+-- Realtime trigger funksiyasi (avtomatik tozalash bilan — Free tier kvotasini tejaydi)
+CREATE OR REPLACE FUNCTION public.emit_realtime_event_fn()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_topic text := coalesce(TG_ARGV[0], TG_TABLE_NAME);
+  v_uid uuid := NULL;
+  v_date date := NULL;
+  v_rec jsonb;
+BEGIN
+  v_rec := CASE WHEN TG_OP = 'DELETE' THEN to_jsonb(OLD) ELSE to_jsonb(NEW) END;
+
+  IF v_topic = 'users' THEN
+    v_uid := (v_rec->>'id')::uuid;
+  ELSIF v_rec ? 'user_id' AND v_rec->>'user_id' IS NOT NULL THEN
+    v_uid := (v_rec->>'user_id')::uuid;
+  END IF;
+
+  IF v_rec ? 'work_date' AND v_rec->>'work_date' IS NOT NULL THEN
+    v_date := (v_rec->>'work_date')::date;
+  ELSIF v_rec ? 'start_date' AND v_rec->>'start_date' IS NOT NULL THEN
+    v_date := (v_rec->>'start_date')::date;
+  END IF;
+
+  INSERT INTO public.realtime_events (topic, target_user_id, work_date, action)
+  VALUES (v_topic, v_uid, v_date, TG_OP);
+
+  -- Jadval shishib ketmasligi uchun faqat oxirgi 200 ta signalni saqlash
+  DELETE FROM public.realtime_events
+  WHERE id < (SELECT coalesce(max(id), 0) - 200 FROM public.realtime_events);
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.emit_realtime_event_fn() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_rt_users ON public.users;
+CREATE TRIGGER trg_rt_users AFTER INSERT OR UPDATE OR DELETE ON public.users
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('users');
+
+DROP TRIGGER IF EXISTS trg_rt_settings ON public.settings;
+CREATE TRIGGER trg_rt_settings AFTER INSERT OR UPDATE ON public.settings
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('settings');
+
+DROP TRIGGER IF EXISTS trg_rt_attendance ON public.attendance_logs;
+CREATE TRIGGER trg_rt_attendance AFTER INSERT OR UPDATE OR DELETE ON public.attendance_logs
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('attendance');
+
+DROP TRIGGER IF EXISTS trg_rt_exits ON public.shift_exits;
+CREATE TRIGGER trg_rt_exits AFTER INSERT OR UPDATE OR DELETE ON public.shift_exits
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('exits');
+
+DROP TRIGGER IF EXISTS trg_rt_tasks ON public.task_rewards;
+CREATE TRIGGER trg_rt_tasks AFTER INSERT OR UPDATE OR DELETE ON public.task_rewards
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('tasks');
+
+DROP TRIGGER IF EXISTS trg_rt_adjustments ON public.payroll_adjustments;
+CREATE TRIGGER trg_rt_adjustments AFTER INSERT OR UPDATE OR DELETE ON public.payroll_adjustments
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('adjustments');
+
+DROP TRIGGER IF EXISTS trg_rt_periods ON public.pay_periods;
+CREATE TRIGGER trg_rt_periods AFTER INSERT OR UPDATE OR DELETE ON public.pay_periods
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('periods');
+
 -- ============================================================================
--- 4. ICHKI YORDAMCHI FUNKSIYALAR
+-- 4. ICHKI YORDAMCHI, DAVR QULFI, AUDIT VA ISH HAQI HISOBLASH FUNKSIYALARI
 -- ============================================================================
 
--- 4.1. URL percent-encodingni UTF-8 matnga aylantirish
 CREATE OR REPLACE FUNCTION public.url_decode_utf8(p_input text)
 RETURNS text
 LANGUAGE plpgsql
@@ -262,7 +529,6 @@ BEGIN
 END;
 $$;
 
--- 4.2. HH:MM matnini daqiqaga aylantirish
 CREATE OR REPLACE FUNCTION public.parse_hhmm_minutes(p_hhmm text, p_default integer DEFAULT NULL)
 RETURNS integer
 LANGUAGE plpgsql
@@ -286,7 +552,6 @@ BEGIN
 END;
 $$;
 
--- 4.3. Haversine formulasi: ikki GPS koordinata orasidagi masofa (metrda)
 CREATE OR REPLACE FUNCTION public.calculate_distance_meters(
   lat1 double precision,
   lng1 double precision,
@@ -315,7 +580,28 @@ AS $$
   END;
 $$;
 
--- 4.4. Foydalanuvchi obyektidan maxfiy ustunlarni (pin_hash va h.k.) olib tashlash
+-- To'lov / karta ma'lumotini xodimning o'zi uchun maskalash (admin to'liq ko'radi)
+CREATE OR REPLACE FUNCTION public.mask_payment_notes(p_raw text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public
+AS $$
+DECLARE
+  v_clean text := trim(coalesce(p_raw, ''));
+  v_digits text;
+BEGIN
+  IF v_clean = '' THEN
+    RETURN '';
+  END IF;
+  v_digits := regexp_replace(v_clean, '\D', '', 'g');
+  IF char_length(v_digits) >= 4 THEN
+    RETURN '•••• ' || right(v_digits, 4);
+  END IF;
+  RETURN '•••• (Kiritilgan)';
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.sanitize_user_json(
   p_user public.users,
   p_for_admin boolean DEFAULT false
@@ -347,10 +633,24 @@ BEGIN
     'telegram_photo_url', coalesce(p_user.telegram_photo_url, ''),
     'full_name', p_user.full_name,
     'role', p_user.role,
+    'position_title', coalesce(p_user.position_title, 'Xodim'),
+    'phone', coalesce(p_user.phone, ''),
+    'hire_date', p_user.hire_date,
+    'hourly_rate_uzs', coalesce(p_user.hourly_rate_uzs, 0),
+    'standard_daily_hours', coalesce(p_user.standard_daily_hours, 9.00),
+    'overtime_multiplier', coalesce(p_user.overtime_multiplier, 1.00),
+    'payment_notes', CASE
+      WHEN p_for_admin THEN coalesce(p_user.payment_notes, '')
+      ELSE public.mask_payment_notes(p_user.payment_notes)
+    END,
+    'emergency_contact', coalesce(p_user.emergency_contact, ''),
+    'employment_status', coalesce(p_user.employment_status, CASE WHEN p_user.is_active THEN 'active' ELSE 'inactive' END),
+    'hr_notes', CASE WHEN p_for_admin THEN coalesce(p_user.hr_notes, '') ELSE '' END,
     'has_pin', (p_user.pin_hash IS NOT NULL AND p_user.pin_hash <> ''),
     'is_active', p_user.is_active,
     'is_approved', p_user.is_approved,
     'created_at', p_user.created_at,
+    'updated_at', p_user.updated_at,
     'last_login_at', p_user.last_login_at,
     'invite_code', CASE WHEN v_has_valid_code THEN p_user.invite_code ELSE NULL END,
     'invite_expires_at', CASE WHEN v_has_valid_code THEN p_user.invite_expires_at ELSE NULL END
@@ -358,7 +658,198 @@ BEGIN
 END;
 $$;
 
--- 4.5. Server vaqtini olish (sozlamadagi timezone bo'yicha)
+-- Hisob-kitob davri qulflangan yoki to'langan bo'lsa o'zgartirishni bloklash
+CREATE OR REPLACE FUNCTION public.assert_date_unlocked(p_work_date date)
+RETURNS void
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_key text;
+  v_status text;
+BEGIN
+  IF p_work_date IS NULL THEN
+    RETURN;
+  END IF;
+  v_key := to_char(p_work_date, 'YYYY-MM');
+  SELECT status INTO v_status
+  FROM public.pay_periods
+  WHERE period_key = v_key
+  LIMIT 1;
+
+  IF v_status IN ('LOCKED', 'PAID') THEN
+    RAISE EXCEPTION 'Ushbu hisob-kitob davri (%) % holatida qulflangan. O''zgartirish kiritish uchun avval "Oylik" bo''limidan davr qulfini oching.', v_key, v_status;
+  END IF;
+END;
+$$;
+
+-- Audit yozuvini qo'shish
+CREATE OR REPLACE FUNCTION public.write_audit_log(
+  p_actor_id uuid,
+  p_actor_name text,
+  p_target_user_id uuid,
+  p_target_table text,
+  p_record_id text,
+  p_action text,
+  p_old jsonb,
+  p_new jsonb,
+  p_reason text DEFAULT ''
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  INSERT INTO public.audit_logs (
+    actor_id, actor_name, target_user_id, target_table, record_id,
+    action, old_value, new_value, reason
+  )
+  VALUES (
+    p_actor_id,
+    coalesce(p_actor_name, ''),
+    p_target_user_id,
+    p_target_table,
+    coalesce(p_record_id, ''),
+    p_action,
+    p_old,
+    p_new,
+    trim(coalesce(p_reason, ''))
+  );
+END;
+$$;
+
+-- Smena davomiyligi, to'lanmaydigan chiqishlar, overtime va maoshni aniq qayta hisoblash
+CREATE OR REPLACE FUNCTION public.recalculate_shift_payroll(p_attendance_id uuid)
+RETURNS public.attendance_logs
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_log public.attendance_logs%ROWTYPE;
+  v_settings public.settings%ROWTYPE;
+  v_max_min integer := 840;
+  v_arr_min integer;
+  v_dep_min integer;
+  v_start_min integer;
+  v_end_min integer;
+  v_late_min integer := 0;
+  v_early_arr_min integer := 0;
+  v_early_min integer := 0;
+  v_late_dep_min integer := 0;
+  v_arr_status text := '';
+  v_dep_status text := '';
+  v_gross integer := 0;
+  v_unpaid_exits integer := 0;
+  v_paid_exits integer := 0;
+  v_net integer := 0;
+  v_std_min integer := 540;
+  v_reg_min integer := 0;
+  v_ot_min integer := 0;
+  v_reg_pay bigint := 0;
+  v_ot_pay bigint := 0;
+  v_is_open boolean := false;
+  v_flagged_long boolean := false;
+BEGIN
+  SELECT * INTO v_log FROM public.attendance_logs WHERE id = p_attendance_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
+  v_max_min := round(coalesce(v_settings.max_shift_hours, 14.00) * 60.0)::integer;
+
+  SELECT
+    coalesce(sum(duration_minutes) FILTER (WHERE status <> 'rejected' AND return_time <> '' AND NOT is_paid), 0)::integer,
+    coalesce(sum(duration_minutes) FILTER (WHERE status = 'approved' AND return_time <> '' AND is_paid), 0)::integer
+  INTO v_unpaid_exits, v_paid_exits
+  FROM public.shift_exits
+  WHERE attendance_id = v_log.id;
+
+  IF v_log.status = 'Ishda' THEN
+    v_start_min := coalesce(public.parse_hhmm_minutes(v_log.scheduled_start, 540), 540);
+    v_end_min := coalesce(public.parse_hhmm_minutes(v_log.scheduled_end, 1080), 1080);
+    v_arr_min := public.parse_hhmm_minutes(v_log.arrival_time, NULL);
+    v_dep_min := public.parse_hhmm_minutes(v_log.departure_time, NULL);
+
+    IF v_arr_min IS NOT NULL THEN
+      v_late_min := greatest(0, v_arr_min - v_start_min);
+      v_early_arr_min := greatest(0, v_start_min - v_arr_min);
+      v_arr_status := CASE
+        WHEN v_late_min > 0 THEN 'Kech qoldi'
+        WHEN v_early_arr_min > 0 THEN 'Erta keldi'
+        ELSE 'Vaqtida'
+      END;
+    END IF;
+
+    IF v_dep_min IS NOT NULL THEN
+      v_early_min := greatest(0, v_end_min - v_dep_min);
+      v_late_dep_min := greatest(0, v_dep_min - v_end_min);
+      v_dep_status := CASE
+        WHEN v_early_min > 0 THEN 'Erta ketdi'
+        WHEN v_late_dep_min > 0 THEN 'Kech ketdi'
+        ELSE 'Vaqtida'
+      END;
+    END IF;
+
+    IF v_arr_min IS NOT NULL AND v_dep_min IS NULL THEN
+      -- Ochiq smena: ketish qayd etilmaguncha yakuniy maoshga qo'shilmaydi
+      v_is_open := true;
+      IF v_log.check_in_at IS NOT NULL AND (extract(epoch FROM (now() - v_log.check_in_at)) / 60.0) > v_max_min THEN
+        v_flagged_long := true;
+      END IF;
+    ELSIF v_arr_min IS NOT NULL AND v_dep_min IS NOT NULL THEN
+      v_is_open := false;
+      IF v_dep_min >= v_arr_min THEN
+        v_gross := v_dep_min - v_arr_min;
+      ELSE
+        v_gross := (v_dep_min + 1440) - v_arr_min;
+      END IF;
+
+      v_flagged_long := (v_gross > v_max_min);
+      v_net := greatest(0, v_gross - v_unpaid_exits);
+      v_std_min := greatest(1, round(coalesce(v_log.standard_hours_snapshot, 9.00) * 60.0)::integer);
+      v_reg_min := least(v_net, v_std_min);
+      v_ot_min := CASE WHEN v_log.overtime_approved THEN greatest(0, v_net - v_std_min) ELSE 0 END;
+
+      v_reg_pay := round((v_reg_min::numeric / 60.0) * coalesce(v_log.hourly_rate_snapshot, 0)::numeric)::bigint;
+      v_ot_pay := round(
+        (v_ot_min::numeric / 60.0) *
+        coalesce(v_log.hourly_rate_snapshot, 0)::numeric *
+        coalesce(v_log.overtime_multiplier_snapshot, 1.00)
+      )::bigint;
+    END IF;
+  END IF;
+
+  UPDATE public.attendance_logs
+  SET arrival_status = v_arr_status,
+      late_minutes = v_late_min,
+      early_arrival_minutes = v_early_arr_min,
+      departure_status = v_dep_status,
+      early_minutes = v_early_min,
+      late_departure_minutes = v_late_dep_min,
+      gross_minutes = v_gross,
+      unpaid_exit_minutes = v_unpaid_exits,
+      paid_exit_minutes = v_paid_exits,
+      net_worked_minutes = v_net,
+      regular_minutes = v_reg_min,
+      overtime_minutes = v_ot_min,
+      regular_pay_uzs = v_reg_pay,
+      overtime_pay_uzs = v_ot_pay,
+      is_open_shift = v_is_open,
+      flagged_long_shift = v_flagged_long,
+      updated_at = now()
+  WHERE id = v_log.id
+  RETURNING * INTO v_log;
+
+  RETURN v_log;
+END;
+$$;
+
+-- Server vaqti va Health Ping (Asia/Tashkent UTC+5)
 CREATE OR REPLACE FUNCTION public.get_server_now()
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -373,8 +864,8 @@ BEGIN
   SELECT * INTO v_s FROM public.settings WHERE id = 1;
   IF NOT FOUND THEN
     v_s.timezone := 'Asia/Tashkent';
-    v_s.work_start := '08:45';
-    v_s.work_end := '18:30';
+    v_s.work_start := '09:00';
+    v_s.work_end := '18:00';
     v_s.geofence_radius_m := 100;
   END IF;
 
@@ -392,7 +883,34 @@ BEGIN
 END;
 $$;
 
--- 4.6. Telegram WebApp initData satrini tekshirish (HMAC-SHA256 + muddati)
+CREATE OR REPLACE FUNCTION public.rpc_health_ping()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tz text;
+  v_local timestamp;
+BEGIN
+  SELECT coalesce(nullif(timezone, ''), 'Asia/Tashkent') INTO v_tz
+  FROM public.settings WHERE id = 1;
+  v_tz := coalesce(v_tz, 'Asia/Tashkent');
+  v_local := now() AT TIME ZONE v_tz;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'version', '4.0.0',
+    'server_ts', now(),
+    'local_date', to_char(v_local, 'YYYY-MM-DD'),
+    'local_time', to_char(v_local, 'HH24:MI'),
+    'timezone', v_tz
+  );
+END;
+$$;
+
+-- Telegram WebApp initData HMAC-SHA256 tekshiruvi
 CREATE OR REPLACE FUNCTION public.verify_telegram_init_data(
   p_init_data text,
   p_override_bot_token text DEFAULT NULL
@@ -455,7 +973,6 @@ BEGIN
   v_auth_date := v_auth_date_txt::bigint;
 
   IF coalesce(v_bot_token, '') <> '' THEN
-    -- Kriptografik HMAC-SHA256 tekshiruvi (Telegram rasmiy spetsifikatsiyasi)
     v_secret_key := hmac(convert_to(v_bot_token, 'UTF8'), convert_to('WebAppData', 'UTF8'), 'sha256');
     v_calc_hash := encode(hmac(convert_to(v_data_check, 'UTF8'), v_secret_key, 'sha256'), 'hex');
 
@@ -466,7 +983,6 @@ BEGIN
       );
     END IF;
 
-    -- 48 soatdan eski initData qabul qilinmaydi
     IF abs(extract(epoch FROM now())::bigint - v_auth_date) > 172800 THEN
       RETURN jsonb_build_object(
         'ok', false,
@@ -503,7 +1019,6 @@ BEGIN
 END;
 $$;
 
--- 4.7. Foydalanuvchiga yangi 256-bit sessiya tokenini yaratish
 CREATE OR REPLACE FUNCTION public.issue_user_session(
   p_user_id uuid,
   p_telegram_id bigint,
@@ -542,7 +1057,6 @@ BEGIN
 END;
 $$;
 
--- 4.8. Sessiya tokenini tekshirish va joriy foydalanuvchini qaytarish
 CREATE OR REPLACE FUNCTION public.require_session_user(
   p_session_token text,
   p_require_admin boolean DEFAULT false
@@ -581,7 +1095,7 @@ BEGIN
   WHERE id = v_sess.user_id
   LIMIT 1;
 
-  IF NOT FOUND OR NOT v_user.is_active OR NOT v_user.is_approved THEN
+  IF NOT FOUND OR NOT v_user.is_active OR v_user.employment_status = 'inactive' OR NOT v_user.is_approved THEN
     RAISE EXCEPTION 'Foydalanuvchi profili faol emas yoki tasdiqlanmagan.';
   END IF;
 
@@ -605,9 +1119,12 @@ BEGIN
 END;
 $$;
 
--- Ichki funksiyalarni tashqi chaqiruvdan yopish
 REVOKE ALL ON FUNCTION
+  public.mask_payment_notes(text),
   public.sanitize_user_json(public.users, boolean),
+  public.assert_date_unlocked(date),
+  public.write_audit_log(uuid, text, uuid, text, text, text, jsonb, jsonb, text),
+  public.recalculate_shift_payroll(uuid),
   public.verify_telegram_init_data(text, text),
   public.issue_user_session(uuid, bigint, text),
   public.require_session_user(text, boolean)
@@ -617,7 +1134,6 @@ FROM PUBLIC, anon, authenticated;
 -- 5. TELEGRAM ID AVTORIZATSIYA RPC FUNKSIYALARI
 -- ============================================================================
 
--- 5.1. Tizim va avtorizatsiya holatini tekshirish (ochish paytida chaqiriladi)
 CREATE OR REPLACE FUNCTION public.rpc_auth_status()
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -642,16 +1158,10 @@ BEGIN
       AND is_approved = true
   ) INTO v_has_linked_admin;
 
-  -- Agar birorta ham admin hali Telegram ID bog'lamagan bo'lsa, birinchi admin
-  -- o'z profilini tanlashi uchun ro'yxat qaytariladi
   IF NOT v_has_linked_admin THEN
     SELECT coalesce(
       jsonb_agg(
-        jsonb_build_object(
-          'id', u.id,
-          'full_name', u.full_name,
-          'role', u.role
-        )
+        jsonb_build_object('id', u.id, 'full_name', u.full_name, 'role', u.role)
         ORDER BY (u.role = 'admin') DESC, u.created_at ASC
       ),
       '[]'::jsonb
@@ -663,19 +1173,19 @@ BEGIN
 
   RETURN jsonb_build_object(
     'ok', true,
+    'version', '4.0.0',
     'has_linked_admin', v_has_linked_admin,
     'bot_token_configured', (coalesce(v_bot_token, '') <> ''),
     'server_now', public.get_server_now(),
     'office_name', coalesce(v_settings.office_name, 'Asosiy ishxona'),
-    'work_start', coalesce(v_settings.work_start, '08:45'),
-    'work_end', coalesce(v_settings.work_end, '18:30'),
+    'work_start', coalesce(v_settings.work_start, '09:00'),
+    'work_end', coalesce(v_settings.work_end, '18:00'),
     'geofence_radius_m', coalesce(v_settings.geofence_radius_m, 100),
     'bootstrap_candidates', v_candidates
   );
 END;
 $$;
 
--- 5.2. Birinchi Administratorni faollashtirish (faqat bazada admin bog'lanmagan bo'lsa ishlaydi)
 CREATE OR REPLACE FUNCTION public.rpc_bootstrap_admin(
   p_user_id uuid DEFAULT NULL,
   p_full_name text DEFAULT '',
@@ -718,19 +1228,16 @@ BEGIN
   END IF;
 
   IF p_telegram_id IS NULL OR p_telegram_id <= 0 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID raqamingizni to''g''ri kiriting (masalan: 123456789).');
+    RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID raqamingizni to''g''ri kiriting.');
   END IF;
 
   IF char_length(v_clean_pin) < 4 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Veb-brauzerdan ham kira olish uchun kamida 4 belgili PIN yoki parol o''rnating.');
+    RETURN jsonb_build_object('ok', false, 'error', 'Kamida 4 belgili PIN yoki parol o''rnating.');
   END IF;
 
   IF v_clean_token <> '' THEN
     IF v_clean_token !~ '^\d+:[A-Za-z0-9_-]{20,}$' THEN
-      RETURN jsonb_build_object(
-        'ok', false,
-        'error', 'Bot Token formati noto''g''ri. @BotFather bergan 123456:ABC-DEF... ko''rinishidagi tokenni kiriting (yoki bo''sh qoldiring).'
-      );
+      RETURN jsonb_build_object('ok', false, 'error', 'Bot Token formati noto''g''ri.');
     END IF;
 
     IF trim(coalesce(p_init_data, '')) <> '' THEN
@@ -744,26 +1251,26 @@ BEGIN
     END IF;
 
     UPDATE public.app_secrets
-    SET telegram_bot_token = v_clean_token,
-        updated_at = now()
+    SET telegram_bot_token = v_clean_token, updated_at = now()
     WHERE id = 1;
   END IF;
 
-  -- Agar shu telegram_id bilan tasdiqlanmagan vaqtinchalik yozuv bo'lsa va boshqa profil tanlansa, uni tozalash
   IF p_user_id IS NOT NULL THEN
-    DELETE FROM public.users
-    WHERE telegram_id = p_telegram_id AND id <> p_user_id;
+    DELETE FROM public.users WHERE telegram_id = p_telegram_id AND id <> p_user_id;
 
     UPDATE public.users
     SET telegram_id = p_telegram_id,
         telegram_username = coalesce(v_clean_username, telegram_username),
         full_name = CASE WHEN v_clean_name <> '' THEN v_clean_name ELSE full_name END,
         role = 'admin',
+        position_title = CASE WHEN position_title = 'Xodim' THEN 'Administrator' ELSE position_title END,
         pin_hash = crypt(v_clean_pin, gen_salt('bf', 8)),
         is_active = true,
+        employment_status = 'active',
         is_approved = true,
         invite_code = NULL,
-        invite_expires_at = NULL
+        invite_expires_at = NULL,
+        updated_at = now()
     WHERE id = p_user_id
     RETURNING * INTO v_user;
   END IF;
@@ -774,11 +1281,11 @@ BEGIN
     END IF;
 
     INSERT INTO public.users (
-      telegram_id, telegram_username, full_name, role, pin_hash, is_active, is_approved
+      telegram_id, telegram_username, full_name, role, position_title, pin_hash, is_active, employment_status, is_approved
     )
     VALUES (
-      p_telegram_id, v_clean_username, v_clean_name, 'admin',
-      crypt(v_clean_pin, gen_salt('bf', 8)), true, true
+      p_telegram_id, v_clean_username, v_clean_name, 'admin', 'Administrator',
+      crypt(v_clean_pin, gen_salt('bf', 8)), true, 'active', true
     )
     ON CONFLICT (telegram_id) DO UPDATE SET
       telegram_username = coalesce(EXCLUDED.telegram_username, public.users.telegram_username),
@@ -786,14 +1293,16 @@ BEGIN
       role = 'admin',
       pin_hash = EXCLUDED.pin_hash,
       is_active = true,
-      is_approved = true
+      employment_status = 'active',
+      is_approved = true,
+      updated_at = now()
     RETURNING * INTO v_user;
   END IF;
 
   UPDATE public.settings
   SET admin_telegram_ids = (
         SELECT array_agg(DISTINCT x)
-        FROM unnest( array_append(coalesce(admin_telegram_ids, '{}'::bigint[]), p_telegram_id) ) AS x
+        FROM unnest(array_append(coalesce(admin_telegram_ids, '{}'::bigint[]), p_telegram_id)) AS x
       ),
       updated_at = now()
   WHERE id = 1
@@ -809,14 +1318,12 @@ BEGIN
     'status', 'authenticated',
     'session_token', v_token,
     'user', public.sanitize_user_json(v_user, true),
-    'settings', to_jsonb(v_settings),
     'bot_token_configured', v_bot_configured,
     'server_now', public.get_server_now()
   );
 END;
 $$;
 
--- 5.3. Telegram Mini App orqali avtomatik kirish (initData + Telegram ID)
 CREATE OR REPLACE FUNCTION public.rpc_auth_telegram_webapp(p_init_data text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -826,18 +1333,17 @@ AS $$
 DECLARE
   v_verify jsonb;
   v_tg_id bigint;
-  v_first text;
-  v_last text;
   v_username text;
-  v_photo text;
+  v_first_name text;
+  v_last_name text;
+  v_photo_url text;
   v_full_name text;
   v_settings public.settings%ROWTYPE;
   v_user public.users%ROWTYPE;
   v_has_linked_admin boolean;
-  v_is_cfg_admin boolean;
-  v_candidates jsonb;
+  v_candidates jsonb := '[]'::jsonb;
   v_token text;
-  v_bot_configured boolean;
+  v_is_listed_admin boolean := false;
 BEGIN
   v_verify := public.verify_telegram_init_data(p_init_data, NULL);
   IF NOT coalesce((v_verify->>'ok')::boolean, false) THEN
@@ -845,158 +1351,141 @@ BEGIN
   END IF;
 
   v_tg_id := (v_verify->>'telegram_id')::bigint;
-  v_first := coalesce(v_verify->>'first_name', '');
-  v_last := coalesce(v_verify->>'last_name', '');
-  v_username := nullif(coalesce(v_verify->>'username', ''), '');
-  v_photo := coalesce(v_verify->>'photo_url', '');
-  v_full_name := trim(concat_ws(' ', nullif(v_first, ''), nullif(v_last, '')));
+  v_username := nullif(trim(coalesce(v_verify->>'username', '')), '');
+  v_first_name := trim(coalesce(v_verify->>'first_name', ''));
+  v_last_name := trim(coalesce(v_verify->>'last_name', ''));
+  v_photo_url := trim(coalesce(v_verify->>'photo_url', ''));
+  v_full_name := trim(v_first_name || ' ' || v_last_name);
   IF v_full_name = '' THEN
     v_full_name := coalesce(v_username, 'Xodim ' || v_tg_id::text);
   END IF;
 
   SELECT * INTO v_settings FROM public.settings WHERE id = 1;
-  v_is_cfg_admin := (v_tg_id = ANY(coalesce(v_settings.admin_telegram_ids, '{}'::bigint[])));
+  v_is_listed_admin := (v_tg_id = ANY(coalesce(v_settings.admin_telegram_ids, '{}'::bigint[])));
 
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
-  FROM public.app_secrets WHERE id = 1;
-
-  -- 1) Mavjud telegram_id bo'yicha qidirish
   SELECT * INTO v_user FROM public.users WHERE telegram_id = v_tg_id LIMIT 1;
 
-  -- 2) Agar topilmasa va admin oldindan @username yozib qo'ygan bo'lsa, avtomatik ulash
-  IF NOT FOUND AND v_username IS NOT NULL THEN
-    SELECT * INTO v_user
-    FROM public.users
-    WHERE telegram_id IS NULL
-      AND is_active = true
-      AND lower(ltrim(coalesce(telegram_username, ''), '@')) = lower(v_username)
-    LIMIT 1;
+  IF FOUND THEN
+    UPDATE public.users
+    SET telegram_username = coalesce(v_username, telegram_username),
+        telegram_photo_url = CASE WHEN v_photo_url <> '' THEN v_photo_url ELSE telegram_photo_url END,
+        role = CASE WHEN v_is_listed_admin THEN 'admin' ELSE role END,
+        is_approved = CASE WHEN v_is_listed_admin THEN true ELSE is_approved END
+    WHERE id = v_user.id
+    RETURNING * INTO v_user;
 
-    IF FOUND THEN
-      UPDATE public.users
-      SET telegram_id = v_tg_id,
-          telegram_username = v_username,
-          telegram_photo_url = CASE WHEN v_photo <> '' THEN v_photo ELSE telegram_photo_url END,
-          is_approved = true,
-          invite_code = NULL,
-          invite_expires_at = NULL
-      WHERE id = v_user.id
-      RETURNING * INTO v_user;
-    END IF;
-  END IF;
-
-  -- 3) Agar bazada hali birorta ham admin ulanmagan bo'lsa — Birinchi Admin oynasini ko'rsatish
-  IF v_user.id IS NULL AND NOT v_is_cfg_admin THEN
-    SELECT EXISTS (
-      SELECT 1 FROM public.users
-      WHERE role = 'admin' AND telegram_id IS NOT NULL AND is_active = true AND is_approved = true
-    ) INTO v_has_linked_admin;
-
-    IF NOT v_has_linked_admin THEN
-      SELECT coalesce(
-        jsonb_agg(
-          jsonb_build_object('id', u.id, 'full_name', u.full_name, 'role', u.role)
-          ORDER BY (u.role = 'admin') DESC, u.created_at ASC
-        ),
-        '[]'::jsonb
-      )
-      INTO v_candidates
-      FROM public.users u
-      WHERE u.telegram_id IS NULL AND u.is_active = true;
-
+    IF NOT v_user.is_active OR v_user.employment_status = 'inactive' THEN
       RETURN jsonb_build_object(
-        'ok', true,
-        'status', 'needs_bootstrap',
-        'hmac_verified', coalesce((v_verify->>'hmac_verified')::boolean, false),
-        'bot_token_configured', v_bot_configured,
-        'telegram_user', jsonb_build_object(
-          'telegram_id', v_tg_id,
-          'full_name', v_full_name,
-          'username', coalesce(v_username, ''),
-          'photo_url', v_photo
-        ),
-        'bootstrap_candidates', v_candidates,
-        'server_now', public.get_server_now()
+        'ok', false,
+        'error', 'Sizning profilingiz arxivlangan (nofaol). Administratorga murojaat qiling.'
       );
     END IF;
+
+    IF NOT v_user.is_approved THEN
+      RETURN jsonb_build_object(
+        'ok', true,
+        'status', 'pending_approval',
+        'telegram_user', v_verify,
+        'user', public.sanitize_user_json(v_user, false)
+      );
+    END IF;
+
+    v_token := public.issue_user_session(v_user.id, v_user.telegram_id, 'telegram_webapp');
+    RETURN jsonb_build_object(
+      'ok', true,
+      'status', 'authenticated',
+      'hmac_verified', coalesce((v_verify->>'hmac_verified')::boolean, false),
+      'session_token', v_token,
+      'user', public.sanitize_user_json(v_user, v_user.role = 'admin'),
+      'server_now', public.get_server_now()
+    );
   END IF;
 
-  -- 4) Agar settings.admin_telegram_ids ichida bo'lsa yoki auto_approve yoqilgan bo'lsa
-  IF v_user.id IS NULL AND (v_is_cfg_admin OR coalesce(v_settings.auto_approve_users, false)) THEN
+  IF v_is_listed_admin THEN
     INSERT INTO public.users (
-      telegram_id, telegram_username, telegram_photo_url, full_name, role, is_active, is_approved
+      telegram_id, telegram_username, telegram_photo_url, full_name, role, position_title,
+      hourly_rate_uzs, standard_daily_hours, overtime_multiplier, is_active, employment_status, is_approved
     )
     VALUES (
-      v_tg_id, v_username, v_photo, v_full_name,
-      CASE WHEN v_is_cfg_admin THEN 'admin' ELSE 'employee' END,
-      true, true
+      v_tg_id, v_username, v_photo_url, v_full_name, 'admin', 'Administrator',
+      coalesce(v_settings.default_hourly_rate_uzs, 25000),
+      coalesce(v_settings.default_daily_hours, 9.00),
+      coalesce(v_settings.default_overtime_multiplier, 1.00),
+      true, 'active', true
     )
     RETURNING * INTO v_user;
-  END IF;
 
-  -- 5) Hali ham ro'yxatda yo'q bo'lsa — 6-xonali kod kiritish yoki so'rov yuborish ekrani
-  IF v_user.id IS NULL THEN
+    v_token := public.issue_user_session(v_user.id, v_user.telegram_id, 'telegram_webapp');
     RETURN jsonb_build_object(
       'ok', true,
-      'status', 'unregistered',
+      'status', 'authenticated',
       'hmac_verified', coalesce((v_verify->>'hmac_verified')::boolean, false),
-      'telegram_user', jsonb_build_object(
-        'telegram_id', v_tg_id,
-        'full_name', v_full_name,
-        'username', coalesce(v_username, ''),
-        'photo_url', v_photo
-      ),
+      'session_token', v_token,
+      'user', public.sanitize_user_json(v_user, true),
       'server_now', public.get_server_now()
     );
   END IF;
 
-  -- 6) Faol emas yoki tasdiqlash kutilmoqda
-  IF NOT v_user.is_active THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'status', 'deactivated',
-      'error', 'Sizning hisobingiz faolsizlantirilgan. Administratorga murojaat qiling.'
-    );
-  END IF;
+  SELECT EXISTS (
+    SELECT 1 FROM public.users
+    WHERE role = 'admin' AND telegram_id IS NOT NULL AND is_active = true AND is_approved = true
+  ) INTO v_has_linked_admin;
 
-  IF NOT v_user.is_approved AND NOT v_is_cfg_admin THEN
+  IF NOT v_has_linked_admin THEN
+    SELECT coalesce(
+      jsonb_agg(
+        jsonb_build_object('id', u.id, 'full_name', u.full_name, 'role', u.role)
+        ORDER BY (u.role = 'admin') DESC, u.created_at ASC
+      ),
+      '[]'::jsonb
+    )
+    INTO v_candidates
+    FROM public.users u
+    WHERE u.telegram_id IS NULL AND u.is_active = true;
+
     RETURN jsonb_build_object(
       'ok', true,
-      'status', 'pending_approval',
-      'telegram_user', jsonb_build_object(
-        'telegram_id', v_tg_id,
-        'full_name', v_user.full_name,
-        'username', coalesce(v_username, v_user.telegram_username, '')
-      ),
+      'status', 'needs_bootstrap',
+      'telegram_user', v_verify,
+      'bootstrap_candidates', v_candidates,
       'server_now', public.get_server_now()
     );
   END IF;
 
-  -- 7) Tasdiqlangan foydalanuvchi — profil ma'lumotlarini yangilash va sessiya berish
-  UPDATE public.users
-  SET telegram_username = coalesce(v_username, telegram_username),
-      telegram_photo_url = CASE WHEN v_photo <> '' THEN v_photo ELSE telegram_photo_url END,
-      role = CASE WHEN v_is_cfg_admin THEN 'admin' ELSE role END,
-      is_approved = CASE WHEN v_is_cfg_admin THEN true ELSE is_approved END
-  WHERE id = v_user.id
-  RETURNING * INTO v_user;
+  IF coalesce(v_settings.auto_approve_users, false) THEN
+    INSERT INTO public.users (
+      telegram_id, telegram_username, telegram_photo_url, full_name, role, position_title,
+      hourly_rate_uzs, standard_daily_hours, overtime_multiplier, is_active, employment_status, is_approved
+    )
+    VALUES (
+      v_tg_id, v_username, v_photo_url, v_full_name, 'employee', 'Xodim',
+      coalesce(v_settings.default_hourly_rate_uzs, 25000),
+      coalesce(v_settings.default_daily_hours, 9.00),
+      coalesce(v_settings.default_overtime_multiplier, 1.00),
+      true, 'active', true
+    )
+    RETURNING * INTO v_user;
 
-  v_token := public.issue_user_session(v_user.id, v_user.telegram_id, 'telegram_webapp');
+    v_token := public.issue_user_session(v_user.id, v_user.telegram_id, 'telegram_webapp');
+    RETURN jsonb_build_object(
+      'ok', true,
+      'status', 'authenticated',
+      'hmac_verified', coalesce((v_verify->>'hmac_verified')::boolean, false),
+      'session_token', v_token,
+      'user', public.sanitize_user_json(v_user, false),
+      'server_now', public.get_server_now()
+    );
+  END IF;
 
   RETURN jsonb_build_object(
     'ok', true,
-    'status', 'authenticated',
-    'hmac_verified', coalesce((v_verify->>'hmac_verified')::boolean, false),
-    'bot_token_configured', v_bot_configured,
-    'session_token', v_token,
-    'user', public.sanitize_user_json(v_user, v_user.role = 'admin'),
-    'settings', to_jsonb(v_settings),
+    'status', 'unregistered',
+    'telegram_user', v_verify,
     'server_now', public.get_server_now()
   );
 END;
 $$;
 
--- 5.4. Telegram ID + PIN / Parol orqali kirish (Veb-brauzer va qo'shimcha kirish uchun)
 CREATE OR REPLACE FUNCTION public.rpc_auth_telegram_pin(
   p_telegram_id bigint,
   p_pin text
@@ -1007,15 +1496,17 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
-  v_clean_pin text := trim(coalesce(p_pin, ''));
   v_user public.users%ROWTYPE;
-  v_settings public.settings%ROWTYPE;
+  v_clean_pin text := trim(coalesce(p_pin, ''));
   v_attempts integer;
   v_token text;
-  v_bot_configured boolean;
 BEGIN
-  IF p_telegram_id IS NULL OR p_telegram_id <= 0 OR v_clean_pin = '' THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID va PIN-parolni kiriting.');
+  IF p_telegram_id IS NULL OR p_telegram_id <= 0 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID raqamingizni kiriting.');
+  END IF;
+
+  IF v_clean_pin = '' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'PIN yoki parolni kiriting.');
   END IF;
 
   SELECT * INTO v_user FROM public.users WHERE telegram_id = p_telegram_id LIMIT 1;
@@ -1023,33 +1514,29 @@ BEGIN
   IF NOT FOUND THEN
     RETURN jsonb_build_object(
       'ok', false,
-      'error', 'Ushbu Telegram ID tizimda topilmadi. Avval Telegram bot orqali kiring yoki 6-xonali bog''lash kodidan foydalaning.'
+      'error', 'Ushbu Telegram ID tizimga bog''lanmagan. 6-xonali kod orqali bog''lang yoki so''rov yuboring.'
     );
+  END IF;
+
+  IF NOT v_user.is_active OR v_user.employment_status = 'inactive' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Profilingiz faol emas.');
+  END IF;
+
+  IF NOT v_user.is_approved THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'So''rovingiz hali administrator tomonidan tasdiqlanmagan.');
   END IF;
 
   IF v_user.pin_locked_until IS NOT NULL AND v_user.pin_locked_until > now() THEN
     RETURN jsonb_build_object(
       'ok', false,
-      'error', 'Ko''p marta xato PIN kiritildi. 5 daqiqadan keyin qayta urinib ko''ring yoki Telegram bot ichidan kiring.'
-    );
-  END IF;
-
-  IF NOT v_user.is_active THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Hisobingiz faol emas. Administratorga murojaat qiling.');
-  END IF;
-
-  IF NOT v_user.is_approved THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'status', 'pending_approval',
-      'error', 'So''rovingiz hali administrator tomonidan tasdiqlanmagan.'
+      'error', 'Ko''p marta xato PIN kiritildi. Bir necha daqiqadan so''ng qayta urinib ko''ring.'
     );
   END IF;
 
   IF coalesce(v_user.pin_hash, '') = '' THEN
     RETURN jsonb_build_object(
       'ok', false,
-      'error', 'Ushbu profilga hali PIN-parol o''rnatilmagan. Ilovani Telegram ichidan ochib "Profil -> PIN o''rnatish" bo''limida PIN yarating yoki administratordan so''rang.'
+      'error', 'Sizda hali veb-PIN o''rnatilmagan. Ilovani Telegram bot ichidan ochib PIN o''rnating yoki admindan yangi PIN so''rang.'
     );
   END IF;
 
@@ -1057,37 +1544,24 @@ BEGIN
     v_attempts := coalesce(v_user.failed_pin_attempts, 0) + 1;
     UPDATE public.users
     SET failed_pin_attempts = v_attempts,
-        pin_locked_until = CASE WHEN v_attempts >= 5 THEN now() + interval '5 minutes' ELSE NULL END
+        pin_locked_until = CASE WHEN v_attempts >= 5 THEN now() + interval '10 minutes' ELSE NULL END
     WHERE id = v_user.id;
 
-    RETURN jsonb_build_object(
-      'ok', false,
-      'error', CASE
-        WHEN v_attempts >= 5 THEN '5 marta xato PIN kiritildi. Hisob 5 daqiqaga vaqtincha bloklandi.'
-        ELSE 'Telegram ID yoki PIN-parol noto''g''ri.'
-      END
-    );
+    RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID yoki PIN-parol noto''g''ri.');
   END IF;
-
-  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
-  FROM public.app_secrets WHERE id = 1;
 
   v_token := public.issue_user_session(v_user.id, v_user.telegram_id, 'telegram_pin');
 
   RETURN jsonb_build_object(
     'ok', true,
     'status', 'authenticated',
-    'bot_token_configured', v_bot_configured,
     'session_token', v_token,
     'user', public.sanitize_user_json(v_user, v_user.role = 'admin'),
-    'settings', to_jsonb(v_settings),
     'server_now', public.get_server_now()
   );
 END;
 $$;
 
--- 5.5. 6-xonali bog'lash kodi orqali xodim profilini Telegram ID ga biriktirish
 CREATE OR REPLACE FUNCTION public.rpc_claim_invite_code(
   p_invite_code text,
   p_telegram_id bigint,
@@ -1101,18 +1575,27 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
-  v_code text := regexp_replace(coalesce(p_invite_code, ''), '\D', '', 'g');
+  v_code text := regexp_replace(trim(coalesce(p_invite_code, '')), '\s+', '', 'g');
   v_clean_pin text := trim(coalesce(p_pin, ''));
   v_clean_username text := nullif(ltrim(trim(coalesce(p_username, '')), '@'), '');
+  v_photo_url text := '';
   v_verify jsonb;
-  v_existing public.users%ROWTYPE;
   v_target public.users%ROWTYPE;
-  v_settings public.settings%ROWTYPE;
+  v_conflict public.users%ROWTYPE;
   v_token text;
-  v_bot_configured boolean;
 BEGIN
-  IF char_length(v_code) <> 6 THEN
-    RETURN jsonb_build_object('ok', false, 'error', '6 xonali bog''lash kodini to''liq kiriting.');
+  IF v_code !~ '^\d{6}$' THEN
+    RETURN jsonb_build_object('ok', false, 'error', '6-xonali bog''lash kodini to''liq kiriting.');
+  END IF;
+
+  IF trim(coalesce(p_init_data, '')) <> '' THEN
+    v_verify := public.verify_telegram_init_data(p_init_data, NULL);
+    IF NOT coalesce((v_verify->>'ok')::boolean, false) THEN
+      RETURN v_verify;
+    END IF;
+    p_telegram_id := (v_verify->>'telegram_id')::bigint;
+    v_clean_username := coalesce(nullif(v_verify->>'username', ''), v_clean_username);
+    v_photo_url := coalesce(v_verify->>'photo_url', '');
   END IF;
 
   IF p_telegram_id IS NULL OR p_telegram_id <= 0 THEN
@@ -1123,19 +1606,6 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'PIN-parol kamida 4 belgidan iborat bo''lishi kerak.');
   END IF;
 
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
-  FROM public.app_secrets WHERE id = 1;
-
-  IF v_bot_configured AND trim(coalesce(p_init_data, '')) <> '' THEN
-    v_verify := public.verify_telegram_init_data(p_init_data, NULL);
-    IF NOT coalesce((v_verify->>'ok')::boolean, false) THEN
-      RETURN v_verify;
-    END IF;
-    IF (v_verify->>'telegram_id')::bigint <> p_telegram_id THEN
-      RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID joriy Telegram hisobingizga mos kelmadi.');
-    END IF;
-  END IF;
-
   SELECT * INTO v_target
   FROM public.users
   WHERE invite_code = v_code
@@ -1144,56 +1614,54 @@ BEGIN
   LIMIT 1;
 
   IF NOT FOUND THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Bog''lash kodi noto''g''ri yoki muddati tugagan. Administratordan yangi kod oling.');
+    RETURN jsonb_build_object('ok', false, 'error', '6-xonali kod noto''g''ri yoki muddati tugagan.');
   END IF;
 
-  SELECT * INTO v_existing
+  SELECT * INTO v_conflict
   FROM public.users
   WHERE telegram_id = p_telegram_id AND id <> v_target.id
   LIMIT 1;
 
   IF FOUND THEN
-    IF v_existing.is_approved THEN
+    IF NOT v_conflict.is_approved THEN
+      DELETE FROM public.users WHERE id = v_conflict.id;
+    ELSE
       RETURN jsonb_build_object(
         'ok', false,
-        'error', format('Ushbu Telegram ID allaqachon "%s" profiliga biriktirilgan.', v_existing.full_name)
+        'error', 'Ushbu Telegram ID allaqachon "' || v_conflict.full_name || '" profiliga biriktirilgan.'
       );
-    ELSE
-      -- Oldin yuborilgan tasdiqlanmagan so'rov yozuvini o'chirib, haqiqiy xodim qatoriga ulaymiz
-      DELETE FROM public.users WHERE id = v_existing.id;
     END IF;
   END IF;
 
   UPDATE public.users
   SET telegram_id = p_telegram_id,
       telegram_username = coalesce(v_clean_username, telegram_username),
+      telegram_photo_url = CASE WHEN v_photo_url <> '' THEN v_photo_url ELSE telegram_photo_url END,
       pin_hash = CASE
         WHEN v_clean_pin <> '' THEN crypt(v_clean_pin, gen_salt('bf', 8))
         ELSE pin_hash
       END,
       invite_code = NULL,
       invite_expires_at = NULL,
+      is_approved = true,
       is_active = true,
-      is_approved = true
+      employment_status = 'active',
+      updated_at = now()
   WHERE id = v_target.id
   RETURNING * INTO v_target;
 
-  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
   v_token := public.issue_user_session(v_target.id, v_target.telegram_id, 'invite_code');
 
   RETURN jsonb_build_object(
     'ok', true,
     'status', 'authenticated',
-    'bot_token_configured', v_bot_configured,
     'session_token', v_token,
     'user', public.sanitize_user_json(v_target, v_target.role = 'admin'),
-    'settings', to_jsonb(v_settings),
     'server_now', public.get_server_now()
   );
 END;
 $$;
 
--- 5.6. Kod bo'lmaganda Administratorga qo'shilish so'rovini yuborish
 CREATE OR REPLACE FUNCTION public.rpc_request_access(
   p_telegram_id bigint,
   p_full_name text,
@@ -1210,82 +1678,78 @@ DECLARE
   v_clean_name text := trim(coalesce(p_full_name, ''));
   v_clean_username text := nullif(ltrim(trim(coalesce(p_username, '')), '@'), '');
   v_clean_pin text := trim(coalesce(p_pin, ''));
+  v_photo_url text := '';
   v_verify jsonb;
   v_existing public.users%ROWTYPE;
-  v_bot_configured boolean;
+  v_settings public.settings%ROWTYPE;
 BEGIN
+  IF trim(coalesce(p_init_data, '')) <> '' THEN
+    v_verify := public.verify_telegram_init_data(p_init_data, NULL);
+    IF NOT coalesce((v_verify->>'ok')::boolean, false) THEN
+      RETURN v_verify;
+    END IF;
+    p_telegram_id := (v_verify->>'telegram_id')::bigint;
+    v_clean_username := coalesce(nullif(v_verify->>'username', ''), v_clean_username);
+    v_photo_url := coalesce(v_verify->>'photo_url', '');
+  END IF;
+
   IF p_telegram_id IS NULL OR p_telegram_id <= 0 THEN
     RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID raqamingizni kiriting.');
   END IF;
 
   IF char_length(v_clean_name) < 2 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Ismingizni to''liq kiriting.');
+    RETURN jsonb_build_object('ok', false, 'error', 'Ism-familiyangizni to''liq kiriting.');
   END IF;
 
   IF v_clean_pin <> '' AND char_length(v_clean_pin) < 4 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'PIN-parol kamida 4 belgidan iborat bo''lishi kerak.');
+    RETURN jsonb_build_object('ok', false, 'error', 'PIN kamida 4 belgidan iborat bo''lishi kerak.');
   END IF;
 
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
-  FROM public.app_secrets WHERE id = 1;
-
-  IF v_bot_configured AND trim(coalesce(p_init_data, '')) <> '' THEN
-    v_verify := public.verify_telegram_init_data(p_init_data, NULL);
-    IF NOT coalesce((v_verify->>'ok')::boolean, false) THEN
-      RETURN v_verify;
-    END IF;
-    IF (v_verify->>'telegram_id')::bigint <> p_telegram_id THEN
-      RETURN jsonb_build_object('ok', false, 'error', 'Telegram ID joriy Telegram hisobingizga mos kelmadi.');
-    END IF;
-  END IF;
-
+  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
   SELECT * INTO v_existing FROM public.users WHERE telegram_id = p_telegram_id LIMIT 1;
 
   IF FOUND THEN
     IF v_existing.is_approved AND v_existing.is_active THEN
       RETURN jsonb_build_object(
         'ok', false,
-        'error', 'Ushbu Telegram ID allaqachon tasdiqlangan. Tizimga kirish bo''limidan foydalaning.'
+        'error', 'Sizning Telegram ID allaqachon tasdiqlangan ("' || v_existing.full_name || '").'
       );
     END IF;
 
     UPDATE public.users
     SET full_name = v_clean_name,
         telegram_username = coalesce(v_clean_username, telegram_username),
-        pin_hash = CASE
-          WHEN v_clean_pin <> '' THEN crypt(v_clean_pin, gen_salt('bf', 8))
-          ELSE pin_hash
-        END
-    WHERE id = v_existing.id;
+        telegram_photo_url = CASE WHEN v_photo_url <> '' THEN v_photo_url ELSE telegram_photo_url END,
+        pin_hash = CASE WHEN v_clean_pin <> '' THEN crypt(v_clean_pin, gen_salt('bf', 8)) ELSE pin_hash END,
+        updated_at = now()
+    WHERE id = v_existing.id
+    RETURNING * INTO v_existing;
   ELSE
     INSERT INTO public.users (
-      telegram_id, telegram_username, full_name, role, pin_hash, is_active, is_approved
+      telegram_id, telegram_username, telegram_photo_url, full_name,
+      role, position_title, hourly_rate_uzs, standard_daily_hours, overtime_multiplier,
+      pin_hash, is_active, employment_status, is_approved
     )
     VALUES (
-      p_telegram_id,
-      v_clean_username,
-      v_clean_name,
-      'employee',
+      p_telegram_id, v_clean_username, v_photo_url, v_clean_name,
+      'employee', 'Xodim',
+      coalesce(v_settings.default_hourly_rate_uzs, 25000),
+      coalesce(v_settings.default_daily_hours, 9.00),
+      coalesce(v_settings.default_overtime_multiplier, 1.00),
       CASE WHEN v_clean_pin <> '' THEN crypt(v_clean_pin, gen_salt('bf', 8)) ELSE NULL END,
-      true,
-      false
-    );
+      true, 'active', false
+    )
+    RETURNING * INTO v_existing;
   END IF;
 
   RETURN jsonb_build_object(
     'ok', true,
     'status', 'pending_approval',
-    'telegram_user', jsonb_build_object(
-      'telegram_id', p_telegram_id,
-      'full_name', v_clean_name,
-      'username', coalesce(v_clean_username, '')
-    ),
-    'server_now', public.get_server_now()
+    'user', public.sanitize_user_json(v_existing, false)
   );
 END;
 $$;
 
--- 5.7. Saqlangan sessiya tokenini tekshirish
 CREATE OR REPLACE FUNCTION public.rpc_validate_session(p_session_token text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1294,31 +1758,22 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_user public.users%ROWTYPE;
-  v_settings public.settings%ROWTYPE;
-  v_bot_configured boolean;
 BEGIN
   BEGIN
     v_user := public.require_session_user(p_session_token, false);
   EXCEPTION WHEN OTHERS THEN
-    RETURN jsonb_build_object('ok', false, 'status', 'expired');
+    RETURN jsonb_build_object('ok', false, 'error', SQLERRM);
   END;
-
-  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
-  FROM public.app_secrets WHERE id = 1;
 
   RETURN jsonb_build_object(
     'ok', true,
     'status', 'authenticated',
-    'bot_token_configured', v_bot_configured,
     'user', public.sanitize_user_json(v_user, v_user.role = 'admin'),
-    'settings', to_jsonb(v_settings),
     'server_now', public.get_server_now()
   );
 END;
 $$;
 
--- 5.8. Tizimdan chiqish (sessiyani bekor qilish)
 CREATE OR REPLACE FUNCTION public.rpc_logout(p_session_token text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1331,15 +1786,12 @@ DECLARE
 BEGIN
   IF v_clean <> '' THEN
     v_hash := encode(digest(convert_to(v_clean, 'UTF8'), 'sha256'), 'hex');
-    UPDATE public.app_sessions
-    SET revoked_at = now()
-    WHERE token_hash = v_hash AND revoked_at IS NULL;
+    UPDATE public.app_sessions SET revoked_at = now() WHERE token_hash = v_hash;
   END IF;
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
--- 5.9. O'z PIN-parolini o'rnatish yoki almashtirish
 CREATE OR REPLACE FUNCTION public.rpc_set_own_pin(
   p_session_token text,
   p_new_pin text,
@@ -1352,31 +1804,31 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_user public.users%ROWTYPE;
+  v_sess public.app_sessions%ROWTYPE;
+  v_hash text;
   v_clean_new text := trim(coalesce(p_new_pin, ''));
   v_clean_cur text := trim(coalesce(p_current_pin, ''));
-  v_hash text;
-  v_auth_method text;
 BEGIN
   v_user := public.require_session_user(p_session_token, false);
 
   IF char_length(v_clean_new) < 4 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Yangi PIN-parol kamida 4 belgidan iborat bo''lishi kerak.');
+    RAISE EXCEPTION 'Yangi PIN yoki parol kamida 4 belgidan iborat bo''lishi kerak.';
   END IF;
 
   v_hash := encode(digest(convert_to(trim(p_session_token), 'UTF8'), 'sha256'), 'hex');
-  SELECT auth_method INTO v_auth_method FROM public.app_sessions WHERE token_hash = v_hash LIMIT 1;
+  SELECT * INTO v_sess FROM public.app_sessions WHERE token_hash = v_hash LIMIT 1;
 
-  -- Agar foydalanuvchi veb-brauzerda PIN bilan kirgan bo'lsa va eski PIN mavjud bo'lsa, joriy PIN so'raladi
-  IF coalesce(v_user.pin_hash, '') <> '' AND coalesce(v_auth_method, '') = 'telegram_pin' THEN
+  IF coalesce(v_user.pin_hash, '') <> '' AND v_sess.auth_method <> 'telegram_webapp' THEN
     IF v_clean_cur = '' OR v_user.pin_hash <> crypt(v_clean_cur, v_user.pin_hash) THEN
-      RETURN jsonb_build_object('ok', false, 'error', 'Joriy PIN-parol noto''g''ri kiritildi.');
+      RAISE EXCEPTION 'Joriy PIN-parol noto''g''ri kiritildi.';
     END IF;
   END IF;
 
   UPDATE public.users
   SET pin_hash = crypt(v_clean_new, gen_salt('bf', 8)),
       failed_pin_attempts = 0,
-      pin_locked_until = NULL
+      pin_locked_until = NULL,
+      updated_at = now()
   WHERE id = v_user.id
   RETURNING * INTO v_user;
 
@@ -1388,10 +1840,10 @@ END;
 $$;
 
 -- ============================================================================
--- 6. ISHCHI MA'LUMOTLAR, SELFI DAVOMAT VA ADMIN BOSHQARUV RPC FUNKSIYALARI
+-- 6. ISHCHI MAYDON, DAVOMAT, ISH HAQI, HR VA AUDIT RPC FUNKSIYALARI
 -- ============================================================================
 
--- 6.1. Foydalanuvchi roliga mos barcha ma'lumotlarni bitta so'rovda yuklash
+-- 6.1. Barcha ishchi ma'lumotlarni olish (Admin uchun to'liq, Xodim uchun faqat o'ziniki)
 CREATE OR REPLACE FUNCTION public.rpc_get_workspace_data(
   p_session_token text,
   p_from_date date DEFAULT NULL,
@@ -1406,17 +1858,41 @@ DECLARE
   v_me public.users%ROWTYPE;
   v_settings public.settings%ROWTYPE;
   v_bot_configured boolean;
+  v_today date;
+  v_max_min integer;
   v_users jsonb;
   v_logs jsonb;
+  v_exits jsonb;
+  v_rewards jsonb;
+  v_adjustments jsonb;
+  v_periods jsonb;
+  v_audits jsonb;
+  v_settings_json jsonb;
 BEGIN
   v_me := public.require_session_user(p_session_token, false);
   SELECT * INTO v_settings FROM public.settings WHERE id = 1;
   SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
   FROM public.app_secrets WHERE id = 1;
 
+  v_today := (now() AT TIME ZONE coalesce(nullif(v_settings.timezone, ''), 'Asia/Tashkent'))::date;
+  v_max_min := round(coalesce(v_settings.max_shift_hours, 14.00) * 60.0)::integer;
+
+  -- 14 soatdan oshib ketgan ochiq smenalarni avtomatik bayroqlash
+  UPDATE public.attendance_logs
+  SET flagged_long_shift = true
+  WHERE is_open_shift = true
+    AND NOT flagged_long_shift
+    AND check_in_at IS NOT NULL
+    AND (extract(epoch FROM (now() - check_in_at)) / 60.0) > v_max_min;
+
   IF v_me.role = 'admin' THEN
+    v_settings_json := to_jsonb(v_settings);
+
     SELECT coalesce(
-      jsonb_agg(public.sanitize_user_json(u, true) ORDER BY u.is_approved ASC, u.created_at ASC),
+      jsonb_agg(
+        public.sanitize_user_json(u, true)
+        ORDER BY u.is_approved ASC, (u.employment_status = 'active') DESC, u.full_name ASC
+      ),
       '[]'::jsonb
     )
     INTO v_users
@@ -1428,9 +1904,58 @@ BEGIN
     )
     INTO v_logs
     FROM public.attendance_logs l
-    WHERE (p_from_date IS NULL OR l.work_date >= p_from_date)
-      AND (p_to_date IS NULL OR l.work_date <= p_to_date);
+    WHERE l.work_date = v_today
+       OR ((p_from_date IS NULL OR l.work_date >= p_from_date)
+           AND (p_to_date IS NULL OR l.work_date <= p_to_date));
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(e) ORDER BY e.work_date DESC, e.exit_time ASC),
+      '[]'::jsonb
+    )
+    INTO v_exits
+    FROM public.shift_exits e
+    WHERE e.work_date = v_today
+       OR ((p_from_date IS NULL OR e.work_date >= p_from_date)
+           AND (p_to_date IS NULL OR e.work_date <= p_to_date));
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(r) ORDER BY r.work_date DESC, r.created_at DESC),
+      '[]'::jsonb
+    )
+    INTO v_rewards
+    FROM public.task_rewards r
+    WHERE (p_from_date IS NULL OR r.work_date >= p_from_date)
+      AND (p_to_date IS NULL OR r.work_date <= p_to_date);
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(a) ORDER BY a.work_date DESC, a.created_at DESC),
+      '[]'::jsonb
+    )
+    INTO v_adjustments
+    FROM public.payroll_adjustments a
+    WHERE (p_from_date IS NULL OR a.work_date >= p_from_date)
+      AND (p_to_date IS NULL OR a.work_date <= p_to_date);
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(p) ORDER BY p.period_key DESC),
+      '[]'::jsonb
+    )
+    INTO v_periods
+    FROM public.pay_periods p;
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(al) ORDER BY al.created_at DESC),
+      '[]'::jsonb
+    )
+    INTO v_audits
+    FROM (
+      SELECT * FROM public.audit_logs
+      ORDER BY created_at DESC
+      LIMIT 150
+    ) al;
   ELSE
+    -- Xodim faqat o'z ma'lumotlarini ko'radi; boshqa xodimlar va admin ID'lari uzatilmaydi
+    v_settings_json := to_jsonb(v_settings) - 'admin_telegram_ids';
     v_users := jsonb_build_array(public.sanitize_user_json(v_me, false));
 
     SELECT coalesce(
@@ -1440,23 +1965,101 @@ BEGIN
     INTO v_logs
     FROM public.attendance_logs l
     WHERE l.user_id = v_me.id
-      AND (p_from_date IS NULL OR l.work_date >= p_from_date)
-      AND (p_to_date IS NULL OR l.work_date <= p_to_date);
+      AND (l.work_date = v_today
+           OR ((p_from_date IS NULL OR l.work_date >= p_from_date)
+               AND (p_to_date IS NULL OR l.work_date <= p_to_date)));
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(e) ORDER BY e.work_date DESC, e.exit_time ASC),
+      '[]'::jsonb
+    )
+    INTO v_exits
+    FROM public.shift_exits e
+    WHERE e.user_id = v_me.id
+      AND (e.work_date = v_today
+           OR ((p_from_date IS NULL OR e.work_date >= p_from_date)
+               AND (p_to_date IS NULL OR e.work_date <= p_to_date)));
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(r) ORDER BY r.work_date DESC, r.created_at DESC),
+      '[]'::jsonb
+    )
+    INTO v_rewards
+    FROM public.task_rewards r
+    WHERE r.user_id = v_me.id
+      AND (p_from_date IS NULL OR r.work_date >= p_from_date)
+      AND (p_to_date IS NULL OR r.work_date <= p_to_date);
+
+    SELECT coalesce(
+      jsonb_agg(to_jsonb(a) ORDER BY a.work_date DESC, a.created_at DESC),
+      '[]'::jsonb
+    )
+    INTO v_adjustments
+    FROM public.payroll_adjustments a
+    WHERE a.user_id = v_me.id
+      AND (p_from_date IS NULL OR a.work_date >= p_from_date)
+      AND (p_to_date IS NULL OR a.work_date <= p_to_date);
+
+    SELECT coalesce(
+      jsonb_agg(
+        jsonb_build_object(
+          'period_key', p.period_key,
+          'start_date', p.start_date,
+          'end_date', p.end_date,
+          'status', p.status,
+          'locked_at', p.locked_at,
+          'paid_at', p.paid_at,
+          'note', p.note
+        )
+        ORDER BY p.period_key DESC
+      ),
+      '[]'::jsonb
+    )
+    INTO v_periods
+    FROM public.pay_periods p;
+
+    SELECT coalesce(
+      jsonb_agg(
+        jsonb_build_object(
+          'id', al.id,
+          'actor_name', al.actor_name,
+          'target_table', al.target_table,
+          'action', al.action,
+          'reason', al.reason,
+          'created_at', al.created_at
+        )
+        ORDER BY al.created_at DESC
+      ),
+      '[]'::jsonb
+    )
+    INTO v_audits
+    FROM (
+      SELECT * FROM public.audit_logs
+      WHERE target_user_id = v_me.id
+      ORDER BY created_at DESC
+      LIMIT 40
+    ) al;
   END IF;
 
   RETURN jsonb_build_object(
     'ok', true,
+    'version', '4.0.0',
     'server_now', public.get_server_now(),
     'bot_token_configured', v_bot_configured,
-    'settings', to_jsonb(v_settings),
+    'settings', v_settings_json,
     'me', public.sanitize_user_json(v_me, v_me.role = 'admin'),
     'users', v_users,
-    'logs', v_logs
+    'logs', v_logs,
+    'shift_exits', v_exits,
+    'task_rewards', v_rewards,
+    'payroll_adjustments', v_adjustments,
+    'pay_periods', v_periods,
+    'audit_logs', v_audits
   );
 END;
 $$;
 
--- 6.2. Xodimning "Keldim (Selfi)" va "Ketdim (Selfi)" yuborishi (Server vaqti + GPS)
+-- 6.2. Xodim: Kelish / Ketish selfisi (Idempotent + Rate Snapshot + Asia/Tashkent)
 CREATE OR REPLACE FUNCTION public.rpc_employee_submit_check(
   p_session_token text,
   p_action text,
@@ -1475,16 +2078,13 @@ DECLARE
   v_settings public.settings%ROWTYPE;
   v_existing public.attendance_logs%ROWTYPE;
   v_result public.attendance_logs%ROWTYPE;
+  v_open_exit public.shift_exits%ROWTYPE;
+  v_exit_start integer;
+  v_exit_end integer;
+  v_exit_dur integer;
   v_local timestamp;
   v_work_date date;
   v_local_time text;
-  v_now_min integer;
-  v_start_min integer;
-  v_end_min integer;
-  v_late_min integer := 0;
-  v_early_arr_min integer := 0;
-  v_early_min integer := 0;
-  v_late_dep_min integer := 0;
   v_distance integer := NULL;
   v_clean_note text := trim(coalesce(p_note, ''));
   v_merged_note text;
@@ -1508,10 +2108,10 @@ BEGIN
   v_local := now() AT TIME ZONE coalesce(nullif(v_settings.timezone, ''), 'Asia/Tashkent');
   v_work_date := v_local::date;
   v_local_time := to_char(v_local, 'HH24:MI');
-  v_now_min := extract(hour FROM v_local)::integer * 60 + extract(minute FROM v_local)::integer;
 
-  v_start_min := coalesce(public.parse_hhmm_minutes(v_settings.work_start, 525), 525);
-  v_end_min := coalesce(public.parse_hhmm_minutes(v_settings.work_end, 1110), 1110);
+  -- Ikki marta tez bosish (double-tap) poygasini oldini oluvchi tranzaksiya qulfi
+  PERFORM pg_advisory_xact_lock(hashtext('att:' || v_user.id::text || ':' || v_work_date::text));
+  PERFORM public.assert_date_unlocked(v_work_date);
 
   IF p_lat IS NOT NULL AND p_lng IS NOT NULL THEN
     v_distance := public.calculate_distance_meters(p_lat, p_lng, v_settings.office_lat, v_settings.office_lng);
@@ -1524,11 +2124,17 @@ BEGIN
 
   IF p_action = 'check_in' THEN
     IF v_existing.id IS NOT NULL AND v_existing.check_in_at IS NOT NULL THEN
+      -- Sekin mobil internetda qayta yuborilgan so'rov uchun idempotent javob
+      IF now() - v_existing.check_in_at < interval '90 seconds' THEN
+        RETURN jsonb_build_object(
+          'ok', true,
+          'idempotent', true,
+          'log', to_jsonb(v_existing),
+          'server_now', public.get_server_now()
+        );
+      END IF;
       RAISE EXCEPTION 'Bugun kelish allaqachon qayd etilgan (%).', v_existing.arrival_time;
     END IF;
-
-    v_late_min := greatest(0, v_now_min - v_start_min);
-    v_early_arr_min := greatest(0, v_start_min - v_now_min);
 
     v_merged_note := CASE
       WHEN v_clean_note = '' THEN coalesce(v_existing.note, '')
@@ -1538,31 +2144,28 @@ BEGIN
 
     INSERT INTO public.attendance_logs (
       user_id, work_date, status,
-      check_in_at, arrival_time, arrival_status, late_minutes, early_arrival_minutes,
+      check_in_at, arrival_time,
       check_in_selfie_url, lat, lng, distance_meters, check_in_note,
       verification_status, rejection_reason, note,
-      scheduled_start, scheduled_end, updated_at
+      scheduled_start, scheduled_end,
+      hourly_rate_snapshot, standard_hours_snapshot, overtime_multiplier_snapshot,
+      is_open_shift, updated_at
     )
     VALUES (
       v_user.id, v_work_date, 'Ishda',
       now(), v_local_time,
-      CASE
-        WHEN v_late_min > 0 THEN 'Kech qoldi'
-        WHEN v_early_arr_min > 0 THEN 'Erta keldi'
-        ELSE 'Vaqtida'
-      END,
-      v_late_min, v_early_arr_min,
       p_selfie_url, p_lat, p_lng, v_distance, v_clean_note,
       'pending', '', v_merged_note,
-      v_settings.work_start, v_settings.work_end, now()
+      v_settings.work_start, v_settings.work_end,
+      coalesce(v_user.hourly_rate_uzs, v_settings.default_hourly_rate_uzs, 25000),
+      coalesce(v_user.standard_daily_hours, v_settings.default_daily_hours, 9.00),
+      coalesce(v_user.overtime_multiplier, v_settings.default_overtime_multiplier, 1.00),
+      true, now()
     )
     ON CONFLICT (user_id, work_date) DO UPDATE SET
       status = 'Ishda',
       check_in_at = now(),
       arrival_time = EXCLUDED.arrival_time,
-      arrival_status = EXCLUDED.arrival_status,
-      late_minutes = EXCLUDED.late_minutes,
-      early_arrival_minutes = EXCLUDED.early_arrival_minutes,
       check_in_selfie_url = EXCLUDED.check_in_selfie_url,
       lat = EXCLUDED.lat,
       lng = EXCLUDED.lng,
@@ -1573,20 +2176,44 @@ BEGIN
       note = EXCLUDED.note,
       scheduled_start = EXCLUDED.scheduled_start,
       scheduled_end = EXCLUDED.scheduled_end,
+      hourly_rate_snapshot = EXCLUDED.hourly_rate_snapshot,
+      standard_hours_snapshot = EXCLUDED.standard_hours_snapshot,
+      overtime_multiplier_snapshot = EXCLUDED.overtime_multiplier_snapshot,
       updated_at = now()
     RETURNING * INTO v_result;
+
+    v_result := public.recalculate_shift_payroll(v_result.id);
   ELSE
     IF v_existing.id IS NULL OR (v_existing.check_in_at IS NULL AND coalesce(v_existing.arrival_time, '') = '') THEN
       RAISE EXCEPTION 'Avval "Keldim (Selfi)" tugmasi orqali kelishni qayd eting.';
     END IF;
 
     IF v_existing.check_out_at IS NOT NULL THEN
+      IF now() - v_existing.check_out_at < interval '90 seconds' THEN
+        RETURN jsonb_build_object(
+          'ok', true,
+          'idempotent', true,
+          'log', to_jsonb(v_existing),
+          'server_now', public.get_server_now()
+        );
+      END IF;
       RAISE EXCEPTION 'Bugun ketish allaqachon qayd etilgan (%).', v_existing.departure_time;
     END IF;
 
-    v_end_min := coalesce(public.parse_hhmm_minutes(v_existing.scheduled_end, NULL), v_end_min);
-    v_early_min := greatest(0, v_end_min - v_now_min);
-    v_late_dep_min := greatest(0, v_now_min - v_end_min);
+    -- Agar xodim vaqtincha chiqishni yopmasdan "Ketdim" bossa, chiqishni shu vaqtda avtomatik yopish
+    FOR v_open_exit IN
+      SELECT * FROM public.shift_exits
+      WHERE attendance_id = v_existing.id AND return_time = ''
+    LOOP
+      v_exit_start := coalesce(public.parse_hhmm_minutes(v_open_exit.exit_time, 0), 0);
+      v_exit_end := coalesce(public.parse_hhmm_minutes(v_local_time, v_exit_start), v_exit_start);
+      v_exit_dur := CASE WHEN v_exit_end >= v_exit_start THEN v_exit_end - v_exit_start ELSE (v_exit_end + 1440) - v_exit_start END;
+      UPDATE public.shift_exits
+      SET return_time = v_local_time,
+          duration_minutes = greatest(0, v_exit_dur),
+          updated_at = now()
+      WHERE id = v_open_exit.id;
+    END LOOP;
 
     v_merged_note := CASE
       WHEN v_clean_note = '' THEN coalesce(v_existing.note, '')
@@ -1597,13 +2224,6 @@ BEGIN
     UPDATE public.attendance_logs
     SET check_out_at = now(),
         departure_time = v_local_time,
-        departure_status = CASE
-          WHEN v_early_min > 0 THEN 'Erta ketdi'
-          WHEN v_late_dep_min > 0 THEN 'Kech ketdi'
-          ELSE 'Vaqtida'
-        END,
-        early_minutes = v_early_min,
-        late_departure_minutes = v_late_dep_min,
         check_out_selfie_url = p_selfie_url,
         check_out_lat = p_lat,
         check_out_lng = p_lng,
@@ -1614,6 +2234,8 @@ BEGIN
         updated_at = now()
     WHERE id = v_existing.id
     RETURNING * INTO v_result;
+
+    v_result := public.recalculate_shift_payroll(v_result.id);
   END IF;
 
   RETURN jsonb_build_object(
@@ -1624,7 +2246,114 @@ BEGIN
 END;
 $$;
 
--- 6.3. Admin: Sozlamalar, ish vaqti, GPS va Telegram Bot Tokenni saqlash
+-- 6.3. Xodim: Faol smena davomida vaqtincha chiqish va qaytishni belgilash
+CREATE OR REPLACE FUNCTION public.rpc_employee_log_exit(
+  p_session_token text,
+  p_action text,
+  p_reason text DEFAULT '',
+  p_exit_id uuid DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_settings public.settings%ROWTYPE;
+  v_local timestamp;
+  v_work_date date;
+  v_local_time text;
+  v_log public.attendance_logs%ROWTYPE;
+  v_exit public.shift_exits%ROWTYPE;
+  v_start_m integer;
+  v_end_m integer;
+  v_dur integer;
+BEGIN
+  v_user := public.require_session_user(p_session_token, false);
+  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
+
+  v_local := now() AT TIME ZONE coalesce(nullif(v_settings.timezone, ''), 'Asia/Tashkent');
+  v_work_date := v_local::date;
+  v_local_time := to_char(v_local, 'HH24:MI');
+
+  PERFORM pg_advisory_xact_lock(hashtext('exit:' || v_user.id::text || ':' || v_work_date::text));
+  PERFORM public.assert_date_unlocked(v_work_date);
+
+  SELECT * INTO v_log
+  FROM public.attendance_logs
+  WHERE user_id = v_user.id AND work_date = v_work_date
+  LIMIT 1;
+
+  IF NOT FOUND OR v_log.status <> 'Ishda' OR coalesce(v_log.arrival_time, '') = '' THEN
+    RAISE EXCEPTION 'Vaqtincha chiqish faqat ishga kelish qayd etilgandan keyin mumkin.';
+  END IF;
+
+  IF coalesce(v_log.departure_time, '') <> '' THEN
+    RAISE EXCEPTION 'Bugungi smenangiz allaqachon yakunlangan.';
+  END IF;
+
+  IF p_action = 'start_exit' THEN
+    SELECT * INTO v_exit
+    FROM public.shift_exits
+    WHERE attendance_id = v_log.id AND return_time = ''
+    LIMIT 1;
+
+    IF FOUND THEN
+      RETURN jsonb_build_object('ok', true, 'idempotent', true, 'exit', to_jsonb(v_exit));
+    END IF;
+
+    IF char_length(trim(coalesce(p_reason, ''))) < 2 THEN
+      RAISE EXCEPTION 'Vaqtincha chiqish sababini kiriting.';
+    END IF;
+
+    INSERT INTO public.shift_exits (
+      attendance_id, user_id, work_date, exit_time, return_time,
+      duration_minutes, reason, is_paid, status
+    )
+    VALUES (
+      v_log.id, v_user.id, v_work_date, v_local_time, '',
+      0, trim(p_reason), false, 'pending'
+    )
+    RETURNING * INTO v_exit;
+  ELSIF p_action = 'end_exit' THEN
+    SELECT * INTO v_exit
+    FROM public.shift_exits
+    WHERE attendance_id = v_log.id
+      AND return_time = ''
+      AND (p_exit_id IS NULL OR id = p_exit_id)
+    ORDER BY created_at DESC
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Faol vaqtincha chiqish topilmadi.';
+    END IF;
+
+    v_start_m := coalesce(public.parse_hhmm_minutes(v_exit.exit_time, 0), 0);
+    v_end_m := coalesce(public.parse_hhmm_minutes(v_local_time, v_start_m), v_start_m);
+    v_dur := CASE WHEN v_end_m >= v_start_m THEN v_end_m - v_start_m ELSE (v_end_m + 1440) - v_start_m END;
+
+    UPDATE public.shift_exits
+    SET return_time = v_local_time,
+        duration_minutes = greatest(1, v_dur),
+        updated_at = now()
+    WHERE id = v_exit.id
+    RETURNING * INTO v_exit;
+
+    PERFORM public.recalculate_shift_payroll(v_log.id);
+  ELSE
+    RAISE EXCEPTION 'Noto''g''ri amal: %', p_action;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'exit', to_jsonb(v_exit),
+    'server_now', public.get_server_now()
+  );
+END;
+$$;
+
+-- 6.4. Admin: Tizim sozlamalarini saqlash (+ Audit)
 CREATE OR REPLACE FUNCTION public.rpc_admin_save_settings(
   p_session_token text,
   p_patch jsonb
@@ -1636,85 +2365,119 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_admin public.users%ROWTYPE;
-  v_settings public.settings%ROWTYPE;
+  v_old public.settings%ROWTYPE;
+  v_cur public.settings%ROWTYPE;
   v_new_token text;
+  v_admin_ids bigint[];
   v_bot_configured boolean;
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
-  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
+  SELECT * INTO v_old FROM public.settings WHERE id = 1;
+  v_cur := v_old;
+
+  IF p_patch ? 'work_start' AND public.parse_hhmm_minutes(p_patch->>'work_start', NULL) IS NOT NULL THEN
+    v_cur.work_start := trim(p_patch->>'work_start');
+  END IF;
+
+  IF p_patch ? 'work_end' AND public.parse_hhmm_minutes(p_patch->>'work_end', NULL) IS NOT NULL THEN
+    v_cur.work_end := trim(p_patch->>'work_end');
+  END IF;
+
+  IF p_patch ? 'timezone' AND trim(coalesce(p_patch->>'timezone', '')) <> '' THEN
+    v_cur.timezone := trim(p_patch->>'timezone');
+  END IF;
+
+  IF p_patch ? 'office_name' AND trim(coalesce(p_patch->>'office_name', '')) <> '' THEN
+    v_cur.office_name := trim(p_patch->>'office_name');
+  END IF;
+
+  IF p_patch ? 'office_lat' AND (p_patch->>'office_lat') IS NOT NULL THEN
+    v_cur.office_lat := (p_patch->>'office_lat')::double precision;
+  END IF;
+
+  IF p_patch ? 'office_lng' AND (p_patch->>'office_lng') IS NOT NULL THEN
+    v_cur.office_lng := (p_patch->>'office_lng')::double precision;
+  END IF;
+
+  IF p_patch ? 'geofence_radius_m' AND (p_patch->>'geofence_radius_m') IS NOT NULL THEN
+    v_cur.geofence_radius_m := least(50000, greatest(10, (p_patch->>'geofence_radius_m')::integer));
+  END IF;
+
+  IF p_patch ? 'require_gps' THEN
+    v_cur.require_gps := coalesce((p_patch->>'require_gps')::boolean, false);
+  END IF;
+
+  IF p_patch ? 'auto_approve_users' THEN
+    v_cur.auto_approve_users := coalesce((p_patch->>'auto_approve_users')::boolean, false);
+  END IF;
+
+  IF p_patch ? 'default_hourly_rate_uzs' AND (p_patch->>'default_hourly_rate_uzs') ~ '^\d+$' THEN
+    v_cur.default_hourly_rate_uzs := greatest(0, (p_patch->>'default_hourly_rate_uzs')::bigint);
+  END IF;
+
+  IF p_patch ? 'default_daily_hours' AND (p_patch->>'default_daily_hours') ~ '^\d+(\.\d+)?$' THEN
+    v_cur.default_daily_hours := least(24.00, greatest(0.50, (p_patch->>'default_daily_hours')::numeric(4,2)));
+  END IF;
+
+  IF p_patch ? 'default_overtime_multiplier' AND (p_patch->>'default_overtime_multiplier') ~ '^\d+(\.\d+)?$' THEN
+    v_cur.default_overtime_multiplier := least(5.00, greatest(0.00, (p_patch->>'default_overtime_multiplier')::numeric(4,2)));
+  END IF;
+
+  IF p_patch ? 'admin_telegram_ids' AND jsonb_typeof(p_patch->'admin_telegram_ids') = 'array' THEN
+    SELECT coalesce(array_agg(DISTINCT (elem)::bigint), '{}'::bigint[])
+    INTO v_admin_ids
+    FROM jsonb_array_elements_text(p_patch->'admin_telegram_ids') AS elem
+    WHERE elem ~ '^\d+$';
+
+    IF v_admin.telegram_id IS NOT NULL AND NOT (v_admin.telegram_id = ANY(v_admin_ids)) THEN
+      v_admin_ids := array_append(v_admin_ids, v_admin.telegram_id);
+    END IF;
+    v_cur.admin_telegram_ids := v_admin_ids;
+  END IF;
+
+  UPDATE public.settings
+  SET work_start = v_cur.work_start,
+      work_end = v_cur.work_end,
+      timezone = v_cur.timezone,
+      office_name = v_cur.office_name,
+      office_lat = v_cur.office_lat,
+      office_lng = v_cur.office_lng,
+      geofence_radius_m = v_cur.geofence_radius_m,
+      require_gps = v_cur.require_gps,
+      auto_approve_users = v_cur.auto_approve_users,
+      admin_telegram_ids = v_cur.admin_telegram_ids,
+      default_hourly_rate_uzs = v_cur.default_hourly_rate_uzs,
+      default_daily_hours = v_cur.default_daily_hours,
+      default_overtime_multiplier = v_cur.default_overtime_multiplier,
+      updated_at = now()
+  WHERE id = 1
+  RETURNING * INTO v_cur;
 
   IF p_patch ? 'telegram_bot_token' THEN
     v_new_token := trim(coalesce(p_patch->>'telegram_bot_token', ''));
     IF v_new_token <> '' AND v_new_token !~ '^\d+:[A-Za-z0-9_-]{20,}$' THEN
-      RAISE EXCEPTION 'Bot Token formati noto''g''ri. @BotFather bergan 123456:ABC-DEF... ko''rinishidagi tokenni kiriting.';
+      RAISE EXCEPTION 'Telegram Bot Token formati noto''g''ri.';
     END IF;
-    UPDATE public.app_secrets
-    SET telegram_bot_token = v_new_token,
-        updated_at = now()
-    WHERE id = 1;
+    UPDATE public.app_secrets SET telegram_bot_token = v_new_token, updated_at = now() WHERE id = 1;
   END IF;
 
-  UPDATE public.settings
-  SET work_start = CASE
-        WHEN p_patch ? 'work_start' AND public.parse_hhmm_minutes(p_patch->>'work_start') IS NOT NULL
-        THEN trim(p_patch->>'work_start')
-        ELSE work_start
-      END,
-      work_end = CASE
-        WHEN p_patch ? 'work_end' AND public.parse_hhmm_minutes(p_patch->>'work_end') IS NOT NULL
-        THEN trim(p_patch->>'work_end')
-        ELSE work_end
-      END,
-      timezone = CASE
-        WHEN p_patch ? 'timezone' AND trim(coalesce(p_patch->>'timezone', '')) <> ''
-        THEN trim(p_patch->>'timezone')
-        ELSE timezone
-      END,
-      office_name = CASE
-        WHEN p_patch ? 'office_name' AND trim(coalesce(p_patch->>'office_name', '')) <> ''
-        THEN trim(p_patch->>'office_name')
-        ELSE office_name
-      END,
-      office_lat = CASE
-        WHEN p_patch ? 'office_lat' AND (p_patch->>'office_lat') IS NOT NULL
-        THEN (p_patch->>'office_lat')::double precision
-        ELSE office_lat
-      END,
-      office_lng = CASE
-        WHEN p_patch ? 'office_lng' AND (p_patch->>'office_lng') IS NOT NULL
-        THEN (p_patch->>'office_lng')::double precision
-        ELSE office_lng
-      END,
-      geofence_radius_m = CASE
-        WHEN p_patch ? 'geofence_radius_m' AND (p_patch->>'geofence_radius_m') IS NOT NULL
-        THEN greatest(10, least(50000, (p_patch->>'geofence_radius_m')::integer))
-        ELSE geofence_radius_m
-      END,
-      require_gps = CASE
-        WHEN p_patch ? 'require_gps' THEN coalesce((p_patch->>'require_gps')::boolean, false)
-        ELSE require_gps
-      END,
-      auto_approve_users = CASE
-        WHEN p_patch ? 'auto_approve_users' THEN coalesce((p_patch->>'auto_approve_users')::boolean, false)
-        ELSE auto_approve_users
-      END,
-      updated_at = now()
-  WHERE id = 1
-  RETURNING * INTO v_settings;
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, NULL, 'settings', '1', 'UPDATE',
+    to_jsonb(v_old), to_jsonb(v_cur), coalesce(p_patch->>'audit_reason', 'Sozlamalar yangilandi')
+  );
 
   SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
   FROM public.app_secrets WHERE id = 1;
 
   RETURN jsonb_build_object(
     'ok', true,
-    'settings', to_jsonb(v_settings),
-    'bot_token_configured', v_bot_configured,
-    'server_now', public.get_server_now()
+    'settings', to_jsonb(v_cur),
+    'bot_token_configured', v_bot_configured
   );
 END;
 $$;
 
--- 6.4. Admin: Xodim qo'shish yoki tahrirlash (Telegram ID, rol, PIN)
+-- 6.5. Admin: Xodim HR profili, stavkasi va ma'lumotlarini qo'shish/tahrirlash (+ Audit)
 CREATE OR REPLACE FUNCTION public.rpc_admin_save_user(
   p_session_token text,
   p_user jsonb
@@ -1726,23 +2489,33 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_admin public.users%ROWTYPE;
+  v_settings public.settings%ROWTYPE;
   v_id uuid := NULL;
+  v_old public.users%ROWTYPE;
+  v_saved public.users%ROWTYPE;
+  v_has_old boolean := false;
   v_name text := trim(coalesce(p_user->>'full_name', ''));
+  v_role text := coalesce(nullif(trim(coalesce(p_user->>'role', '')), ''), 'employee');
+  v_position text := coalesce(nullif(trim(coalesce(p_user->>'position_title', '')), ''), CASE WHEN v_role = 'admin' THEN 'Administrator' ELSE 'Xodim' END);
+  v_phone text := trim(coalesce(p_user->>'phone', ''));
+  v_hire_date date := NULL;
+  v_hourly_rate bigint;
+  v_daily_hours numeric(4,2);
+  v_ot_mult numeric(4,2);
+  v_payment_notes text := trim(coalesce(p_user->>'payment_notes', ''));
+  v_emergency text := trim(coalesce(p_user->>'emergency_contact', ''));
+  v_emp_status text := coalesce(nullif(trim(coalesce(p_user->>'employment_status', '')), ''), 'active');
+  v_hr_notes text := trim(coalesce(p_user->>'hr_notes', ''));
   v_tg_txt text := trim(coalesce(p_user->>'telegram_id', ''));
   v_tg_id bigint := NULL;
   v_username text := nullif(ltrim(trim(coalesce(p_user->>'telegram_username', '')), '@'), '');
-  v_role text := coalesce(p_user->>'role', 'employee');
-  v_is_active boolean := coalesce((p_user->>'is_active')::boolean, true);
-  v_is_approved boolean := coalesce((p_user->>'is_approved')::boolean, true);
   v_new_pin text := trim(coalesce(p_user->>'new_pin', ''));
-  v_clear_pin boolean := coalesce((p_user->>'clear_pin')::boolean, false);
-  v_saved public.users%ROWTYPE;
+  v_is_active boolean := true;
+  v_is_approved boolean := coalesce((p_user->>'is_approved')::boolean, true);
+  v_reason text := trim(coalesce(p_user->>'audit_reason', ''));
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
-
-  IF trim(coalesce(p_user->>'id', '')) <> '' THEN
-    v_id := (p_user->>'id')::uuid;
-  END IF;
+  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
 
   IF char_length(v_name) < 2 THEN
     RAISE EXCEPTION 'Xodim ismini to''liq kiriting.';
@@ -1752,6 +2525,39 @@ BEGIN
     RAISE EXCEPTION 'Noto''g''ri rol: %', v_role;
   END IF;
 
+  IF p_user ? 'is_active' AND p_user->>'is_active' IS NOT NULL THEN
+    v_is_active := (p_user->>'is_active')::boolean;
+    IF NOT (p_user ? 'employment_status') THEN
+      v_emp_status := CASE WHEN v_is_active THEN 'active' ELSE 'inactive' END;
+    END IF;
+  END IF;
+
+  IF v_emp_status NOT IN ('active', 'inactive') THEN
+    v_emp_status := 'active';
+  END IF;
+  v_is_active := (v_emp_status = 'active');
+
+  IF trim(coalesce(p_user->>'hire_date', '')) ~ '^\d{4}-\d{2}-\d{2}$' THEN
+    v_hire_date := (p_user->>'hire_date')::date;
+  END IF;
+
+  v_hourly_rate := CASE
+    WHEN trim(coalesce(p_user->>'hourly_rate_uzs', '')) ~ '^\d+$' THEN greatest(0, (p_user->>'hourly_rate_uzs')::bigint)
+    ELSE coalesce(v_settings.default_hourly_rate_uzs, 25000)
+  END;
+
+  v_daily_hours := CASE
+    WHEN trim(coalesce(p_user->>'standard_daily_hours', '')) ~ '^\d+(\.\d+)?$' THEN
+      least(24.00, greatest(0.50, (p_user->>'standard_daily_hours')::numeric(4,2)))
+    ELSE coalesce(v_settings.default_daily_hours, 9.00)
+  END;
+
+  v_ot_mult := CASE
+    WHEN trim(coalesce(p_user->>'overtime_multiplier', '')) ~ '^\d+(\.\d+)?$' THEN
+      least(5.00, greatest(0.00, (p_user->>'overtime_multiplier')::numeric(4,2)))
+    ELSE coalesce(v_settings.default_overtime_multiplier, 1.00)
+  END;
+
   IF v_tg_txt <> '' THEN
     IF v_tg_txt !~ '^\d+$' THEN
       RAISE EXCEPTION 'Telegram ID faqat raqamlardan iborat bo''lishi kerak.';
@@ -1760,63 +2566,86 @@ BEGIN
   END IF;
 
   IF v_new_pin <> '' AND char_length(v_new_pin) < 4 THEN
-    RAISE EXCEPTION 'PIN-parol kamida 4 belgidan iborat bo''lishi kerak.';
+    RAISE EXCEPTION 'PIN kamida 4 belgidan iborat bo''lishi kerak.';
   END IF;
 
-  IF v_id IS NOT NULL AND v_id = v_admin.id THEN
-    IF v_role <> 'admin' OR NOT v_is_active THEN
-      RAISE EXCEPTION 'O''zingizning administrator huquqingizni olib tashlay olmaysiz.';
-    END IF;
+  IF coalesce(p_user->>'id', '') <> '' THEN
+    v_id := (p_user->>'id')::uuid;
+    SELECT * INTO v_old FROM public.users WHERE id = v_id LIMIT 1;
+    v_has_old := FOUND;
   END IF;
 
-  IF v_tg_id IS NOT NULL THEN
-    IF EXISTS (
-      SELECT 1 FROM public.users
-      WHERE telegram_id = v_tg_id AND (v_id IS NULL OR id <> v_id)
-    ) THEN
-      RAISE EXCEPTION 'Ushbu Telegram ID (%) boshqa foydalanuvchiga allaqachon biriktirilgan.', v_tg_id;
-    END IF;
+  IF v_id IS NOT NULL AND v_id = v_admin.id AND (NOT v_is_active OR v_role <> 'admin') THEN
+    RAISE EXCEPTION 'O''zingizning administrator huquqingizni yoki faolligingizni o''chira olmaysiz.';
   END IF;
 
-  IF v_id IS NOT NULL THEN
+  IF v_tg_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.users u WHERE u.telegram_id = v_tg_id AND (v_id IS NULL OR u.id <> v_id)
+  ) THEN
+    RAISE EXCEPTION 'Ushbu Telegram ID (%) boshqa profilga biriktirilgan.', v_tg_id;
+  END IF;
+
+  IF v_id IS NOT NULL AND v_has_old THEN
     UPDATE public.users
     SET full_name = v_name,
+        role = v_role,
+        position_title = v_position,
+        phone = v_phone,
+        hire_date = v_hire_date,
+        hourly_rate_uzs = v_hourly_rate,
+        standard_daily_hours = v_daily_hours,
+        overtime_multiplier = v_ot_mult,
+        payment_notes = v_payment_notes,
+        emergency_contact = v_emergency,
+        employment_status = v_emp_status,
+        hr_notes = v_hr_notes,
         telegram_id = v_tg_id,
         telegram_username = v_username,
-        role = v_role,
         is_active = v_is_active,
         is_approved = v_is_approved,
         pin_hash = CASE
           WHEN v_new_pin <> '' THEN crypt(v_new_pin, gen_salt('bf', 8))
-          WHEN v_clear_pin THEN NULL
           ELSE pin_hash
         END,
-        failed_pin_attempts = CASE WHEN v_new_pin <> '' OR v_clear_pin THEN 0 ELSE failed_pin_attempts END,
-        pin_locked_until = CASE WHEN v_new_pin <> '' OR v_clear_pin THEN NULL ELSE pin_locked_until END
+        failed_pin_attempts = CASE WHEN v_new_pin <> '' THEN 0 ELSE failed_pin_attempts END,
+        pin_locked_until = CASE WHEN v_new_pin <> '' THEN NULL ELSE pin_locked_until END,
+        updated_at = now()
     WHERE id = v_id
     RETURNING * INTO v_saved;
 
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'Tahrirlanayotgan xodim topilmadi.';
-    END IF;
-
-    IF NOT v_is_active OR NOT v_is_approved THEN
+    IF NOT v_is_active THEN
       UPDATE public.app_sessions SET revoked_at = now() WHERE user_id = v_saved.id AND revoked_at IS NULL;
     END IF;
+
+    PERFORM public.write_audit_log(
+      v_admin.id, v_admin.full_name, v_saved.id, 'users', v_saved.id::text, 'UPDATE',
+      public.sanitize_user_json(v_old, true),
+      public.sanitize_user_json(v_saved, true),
+      coalesce(nullif(v_reason, ''), 'Xodim HR profili / stavkasi yangilandi')
+    );
   ELSE
     INSERT INTO public.users (
-      full_name, telegram_id, telegram_username, role, pin_hash, is_active, is_approved
+      full_name, role, position_title, phone, hire_date,
+      hourly_rate_uzs, standard_daily_hours, overtime_multiplier,
+      payment_notes, emergency_contact, employment_status, hr_notes,
+      telegram_id, telegram_username, pin_hash, is_active, is_approved
     )
     VALUES (
-      v_name,
-      v_tg_id,
-      v_username,
-      v_role,
+      v_name, v_role, v_position, v_phone, v_hire_date,
+      v_hourly_rate, v_daily_hours, v_ot_mult,
+      v_payment_notes, v_emergency, v_emp_status, v_hr_notes,
+      v_tg_id, v_username,
       CASE WHEN v_new_pin <> '' THEN crypt(v_new_pin, gen_salt('bf', 8)) ELSE NULL END,
-      v_is_active,
-      v_is_approved
+      v_is_active, v_is_approved
     )
     RETURNING * INTO v_saved;
+
+    PERFORM public.write_audit_log(
+      v_admin.id, v_admin.full_name, v_saved.id, 'users', v_saved.id::text, 'CREATE',
+      NULL,
+      public.sanitize_user_json(v_saved, true),
+      coalesce(nullif(v_reason, ''), 'Yangi xodim qo''shildi')
+    );
   END IF;
 
   RETURN jsonb_build_object(
@@ -1826,7 +2655,7 @@ BEGIN
 END;
 $$;
 
--- 6.5. Admin: Xodimni o'chirish
+-- 6.6. Admin: Xodimni arxivlash yoki o'chirish (tarixiy yozuvlar bo'lsa avtomatik arxivlaydi!)
 CREATE OR REPLACE FUNCTION public.rpc_admin_delete_user(
   p_session_token text,
   p_user_id uuid
@@ -1838,19 +2667,61 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_admin public.users%ROWTYPE;
+  v_target public.users%ROWTYPE;
+  v_has_history boolean;
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
 
   IF p_user_id = v_admin.id THEN
-    RAISE EXCEPTION 'O''z administrator profilingizni o''chira olmaysiz.';
+    RAISE EXCEPTION 'O''z profilingizni o''chira olmaysiz.';
   END IF;
 
+  SELECT * INTO v_target FROM public.users WHERE id = p_user_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Xodim topilmadi.';
+  END IF;
+
+  SELECT (
+    EXISTS (SELECT 1 FROM public.attendance_logs WHERE user_id = p_user_id) OR
+    EXISTS (SELECT 1 FROM public.task_rewards WHERE user_id = p_user_id) OR
+    EXISTS (SELECT 1 FROM public.payroll_adjustments WHERE user_id = p_user_id)
+  ) INTO v_has_history;
+
+  IF v_has_history THEN
+    -- Tarixiy maosh va davomat ma'lumotlari yo'qolmasligi uchun arxivga o'tkazish
+    UPDATE public.users
+    SET is_active = false,
+        employment_status = 'inactive',
+        updated_at = now()
+    WHERE id = p_user_id
+    RETURNING * INTO v_target;
+
+    UPDATE public.app_sessions SET revoked_at = now() WHERE user_id = p_user_id AND revoked_at IS NULL;
+
+    PERFORM public.write_audit_log(
+      v_admin.id, v_admin.full_name, v_target.id, 'users', v_target.id::text, 'ARCHIVE',
+      NULL, public.sanitize_user_json(v_target, true),
+      'Tarixiy davomat/maosh yozuvlari saqlanishi uchun xodim arxivlandi'
+    );
+
+    RETURN jsonb_build_object(
+      'ok', true,
+      'archived', true,
+      'user', public.sanitize_user_json(v_target, true)
+    );
+  END IF;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, NULL, 'users', v_target.id::text, 'DELETE',
+    public.sanitize_user_json(v_target, true), NULL, 'Tarixsiz profil o''chirildi'
+  );
+
   DELETE FROM public.users WHERE id = p_user_id;
-  RETURN jsonb_build_object('ok', true);
+  RETURN jsonb_build_object('ok', true, 'archived', false);
 END;
 $$;
 
--- 6.6. Admin: Xodim uchun 6 xonali bog'lash kodini yaratish (48 soat amal qiladi)
+-- 6.7. Admin: 6-xonali bog'lash kodi
 CREATE OR REPLACE FUNCTION public.rpc_admin_generate_invite_code(
   p_session_token text,
   p_user_id uuid
@@ -1861,22 +2732,18 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
-  v_admin public.users%ROWTYPE;
   v_code text;
   v_tries integer := 0;
   v_saved public.users%ROWTYPE;
 BEGIN
-  v_admin := public.require_session_user(p_session_token, true);
+  PERFORM public.require_session_user(p_session_token, true);
 
   LOOP
     v_tries := v_tries + 1;
-    v_code := lpad(((get_byte(gen_random_bytes(4), 0) * 16777216::bigint
-                   + get_byte(gen_random_bytes(4), 0) * 65536::bigint
-                   + get_byte(gen_random_bytes(4), 0) * 256::bigint
-                   + get_byte(gen_random_bytes(4), 0)) % 900000 + 100000)::text, 6, '0');
+    v_code := lpad((floor(random() * 900000) + 100000)::integer::text, 6, '0');
     EXIT WHEN NOT EXISTS (
       SELECT 1 FROM public.users WHERE invite_code = v_code AND invite_expires_at > now()
-    ) OR v_tries > 10;
+    ) OR v_tries > 20;
   END LOOP;
 
   UPDATE public.users
@@ -1891,14 +2758,14 @@ BEGIN
 
   RETURN jsonb_build_object(
     'ok', true,
-    'invite_code', v_code,
+    'invite_code', v_saved.invite_code,
     'invite_expires_at', v_saved.invite_expires_at,
     'user', public.sanitize_user_json(v_saved, true)
   );
 END;
 $$;
 
--- 6.7. Admin: Tasdiqlash kutayotgan Telegram so'rovni mavjud xodimga biriktirish yoki tasdiqlash
+-- 6.8. Admin: Kirish so'rovini tasdiqlash / biriktirish / rad etish
 CREATE OR REPLACE FUNCTION public.rpc_admin_resolve_pending(
   p_session_token text,
   p_pending_user_id uuid,
@@ -1927,19 +2794,19 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'action', 'rejected');
   ELSIF p_action = 'approve_new' THEN
     UPDATE public.users
-    SET is_approved = true,
-        is_active = true
+    SET is_approved = true, is_active = true, employment_status = 'active', updated_at = now()
     WHERE id = v_pending.id
     RETURNING * INTO v_target;
 
-    RETURN jsonb_build_object(
-      'ok', true,
-      'action', 'approved_new',
-      'user', public.sanitize_user_json(v_target, true)
+    PERFORM public.write_audit_log(
+      v_admin.id, v_admin.full_name, v_target.id, 'users', v_target.id::text, 'APPROVE',
+      NULL, public.sanitize_user_json(v_target, true), 'Telegram kirish so''rovi tasdiqlandi'
     );
-  ELSIF p_action = 'merge' THEN
-    IF p_target_employee_id IS NULL OR p_target_employee_id = v_pending.id THEN
-      RAISE EXCEPTION 'Biriktiriladigan xodimni tanlang.';
+
+    RETURN jsonb_build_object('ok', true, 'action', 'approved_new', 'user', public.sanitize_user_json(v_target, true));
+  ELSIF p_action = 'merge_into' THEN
+    IF p_target_employee_id IS NULL THEN
+      RAISE EXCEPTION 'Biriktirish uchun mavjud xodimni tanlang.';
     END IF;
 
     SELECT * INTO v_target FROM public.users WHERE id = p_target_employee_id LIMIT 1;
@@ -1947,11 +2814,6 @@ BEGIN
       RAISE EXCEPTION 'Tanlangan xodim topilmadi.';
     END IF;
 
-    IF v_target.telegram_id IS NOT NULL AND v_target.telegram_id <> v_pending.telegram_id THEN
-      RAISE EXCEPTION '"%" profiliga boshqa Telegram ID allaqachon biriktirilgan.', v_target.full_name;
-    END IF;
-
-    -- Unique constraint to'qnashmasligi uchun avval vaqtinchalik yozuvni o'chiramiz
     DELETE FROM public.users WHERE id = v_pending.id;
 
     UPDATE public.users
@@ -1961,26 +2823,29 @@ BEGIN
           WHEN coalesce(v_pending.telegram_photo_url, '') <> '' THEN v_pending.telegram_photo_url
           ELSE telegram_photo_url
         END,
-        pin_hash = coalesce(pin_hash, v_pending.pin_hash),
+        pin_hash = coalesce(v_pending.pin_hash, pin_hash),
+        is_approved = true,
+        is_active = true,
+        employment_status = 'active',
         invite_code = NULL,
         invite_expires_at = NULL,
-        is_active = true,
-        is_approved = true
+        updated_at = now()
     WHERE id = v_target.id
     RETURNING * INTO v_target;
 
-    RETURN jsonb_build_object(
-      'ok', true,
-      'action', 'merged',
-      'user', public.sanitize_user_json(v_target, true)
+    PERFORM public.write_audit_log(
+      v_admin.id, v_admin.full_name, v_target.id, 'users', v_target.id::text, 'LINK_TG',
+      NULL, public.sanitize_user_json(v_target, true), 'Telegram hisob mavjud xodimga biriktirildi'
     );
+
+    RETURN jsonb_build_object('ok', true, 'action', 'merged', 'user', public.sanitize_user_json(v_target, true));
   ELSE
     RAISE EXCEPTION 'Noto''g''ri amal: %', p_action;
   END IF;
 END;
 $$;
 
--- 6.8. Admin: Bitta davomat va jarima/jazo yozuvini kiritish yoki tahrirlash
+-- 6.9. Admin: Smena va davomat yozuvini qo'shish/tahrirlash (+ Rate Snapshot + Audit + Period Lock)
 CREATE OR REPLACE FUNCTION public.rpc_admin_upsert_log(
   p_session_token text,
   p_log jsonb
@@ -1993,26 +2858,22 @@ AS $$
 DECLARE
   v_admin public.users%ROWTYPE;
   v_settings public.settings%ROWTYPE;
+  v_emp public.users%ROWTYPE;
+  v_existing public.attendance_logs%ROWTYPE;
+  v_has_existing boolean := false;
   v_user_id uuid;
   v_work_date date;
   v_status text;
   v_sched_start text;
   v_sched_end text;
-  v_arr_time text;
-  v_dep_time text;
-  v_arr_min integer;
-  v_dep_min integer;
-  v_start_min integer;
-  v_end_min integer;
-  v_late_min integer := 0;
-  v_early_arr_min integer := 0;
-  v_early_min integer := 0;
-  v_late_dep_min integer := 0;
-  v_arr_status text := '';
-  v_dep_status text := '';
+  v_arr_time text := '';
+  v_dep_time text := '';
+  v_hourly_snap bigint;
+  v_std_hours_snap numeric(4,2);
+  v_ot_mult_snap numeric(4,2);
+  v_ot_approved boolean := true;
   v_verify_status text;
-  v_penalty_status text;
-  v_punish_status text;
+  v_reason text := trim(coalesce(p_log->>'audit_reason', ''));
   v_saved public.attendance_logs%ROWTYPE;
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
@@ -2020,125 +2881,139 @@ BEGIN
 
   v_user_id := (p_log->>'user_id')::uuid;
   v_work_date := (p_log->>'work_date')::date;
-  v_status := coalesce(nullif(p_log->>'status', ''), 'Ishda');
+  PERFORM public.assert_date_unlocked(v_work_date);
 
+  SELECT * INTO v_emp FROM public.users WHERE id = v_user_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Xodim topilmadi.';
+  END IF;
+
+  SELECT * INTO v_existing
+  FROM public.attendance_logs
+  WHERE user_id = v_user_id AND work_date = v_work_date
+  LIMIT 1;
+  v_has_existing := FOUND;
+
+  v_status := coalesce(nullif(p_log->>'status', ''), 'Ishda');
   IF v_status NOT IN ('Ishda', 'Ruxsatli', 'Dam olish', 'Sababsiz kelmadi') THEN
     RAISE EXCEPTION 'Noto''g''ri davomat holati: %', v_status;
   END IF;
 
-  v_sched_start := coalesce(nullif(trim(coalesce(p_log->>'scheduled_start', '')), ''), v_settings.work_start, '08:45');
-  v_sched_end := coalesce(nullif(trim(coalesce(p_log->>'scheduled_end', '')), ''), v_settings.work_end, '18:30');
-  v_start_min := coalesce(public.parse_hhmm_minutes(v_sched_start, 525), 525);
-  v_end_min := coalesce(public.parse_hhmm_minutes(v_sched_end, 1110), 1110);
+  v_sched_start := coalesce(
+    nullif(trim(coalesce(p_log->>'scheduled_start', '')), ''),
+    CASE WHEN v_has_existing THEN v_existing.scheduled_start ELSE NULL END,
+    v_settings.work_start,
+    '09:00'
+  );
+  v_sched_end := coalesce(
+    nullif(trim(coalesce(p_log->>'scheduled_end', '')), ''),
+    CASE WHEN v_has_existing THEN v_existing.scheduled_end ELSE NULL END,
+    v_settings.work_end,
+    '18:00'
+  );
+
+  -- Tarixiy stavka snapshot: mavjud yozuvda oldingi snapshot saqlanadi (agar admin atayin yangi qiymat bermasa)
+  v_hourly_snap := CASE
+    WHEN trim(coalesce(p_log->>'hourly_rate_snapshot', '')) ~ '^\d+$' THEN (p_log->>'hourly_rate_snapshot')::bigint
+    WHEN v_has_existing THEN v_existing.hourly_rate_snapshot
+    ELSE coalesce(v_emp.hourly_rate_uzs, v_settings.default_hourly_rate_uzs, 25000)
+  END;
+
+  v_std_hours_snap := CASE
+    WHEN trim(coalesce(p_log->>'standard_hours_snapshot', '')) ~ '^\d+(\.\d+)?$' THEN (p_log->>'standard_hours_snapshot')::numeric(4,2)
+    WHEN v_has_existing THEN v_existing.standard_hours_snapshot
+    ELSE coalesce(v_emp.standard_daily_hours, v_settings.default_daily_hours, 9.00)
+  END;
+
+  v_ot_mult_snap := CASE
+    WHEN trim(coalesce(p_log->>'overtime_multiplier_snapshot', '')) ~ '^\d+(\.\d+)?$' THEN (p_log->>'overtime_multiplier_snapshot')::numeric(4,2)
+    WHEN v_has_existing THEN v_existing.overtime_multiplier_snapshot
+    ELSE coalesce(v_emp.overtime_multiplier, v_settings.default_overtime_multiplier, 1.00)
+  END;
+
+  v_ot_approved := CASE
+    WHEN p_log ? 'overtime_approved' AND p_log->>'overtime_approved' IS NOT NULL THEN (p_log->>'overtime_approved')::boolean
+    WHEN v_has_existing THEN v_existing.overtime_approved
+    ELSE true
+  END;
 
   IF v_status = 'Ishda' THEN
     v_arr_time := trim(coalesce(p_log->>'arrival_time', ''));
     v_dep_time := trim(coalesce(p_log->>'departure_time', ''));
-    v_arr_min := public.parse_hhmm_minutes(v_arr_time, NULL);
-    v_dep_min := public.parse_hhmm_minutes(v_dep_time, NULL);
-
-    IF v_arr_min IS NOT NULL THEN
-      v_late_min := greatest(0, v_arr_min - v_start_min);
-      v_early_arr_min := greatest(0, v_start_min - v_arr_min);
-      v_arr_status := CASE
-        WHEN v_late_min > 0 THEN 'Kech qoldi'
-        WHEN v_early_arr_min > 0 THEN 'Erta keldi'
-        ELSE 'Vaqtida'
-      END;
-    ELSE
-      v_arr_time := '';
-    END IF;
-
-    IF v_dep_min IS NOT NULL THEN
-      v_early_min := greatest(0, v_end_min - v_dep_min);
-      v_late_dep_min := greatest(0, v_dep_min - v_end_min);
-      v_dep_status := CASE
-        WHEN v_early_min > 0 THEN 'Erta ketdi'
-        WHEN v_late_dep_min > 0 THEN 'Kech ketdi'
-        ELSE 'Vaqtida'
-      END;
-    ELSE
-      v_dep_time := '';
-    END IF;
-  ELSE
-    -- Ruxsatli / Dam olish / Sababsiz kelmadi uchun soat va kechikish 0 hisoblanadi
-    v_arr_time := '';
-    v_dep_time := '';
-    v_arr_status := '';
-    v_dep_status := '';
-    v_late_min := 0;
-    v_early_arr_min := 0;
-    v_early_min := 0;
-    v_late_dep_min := 0;
+    IF public.parse_hhmm_minutes(v_arr_time, NULL) IS NULL THEN v_arr_time := ''; END IF;
+    IF public.parse_hhmm_minutes(v_dep_time, NULL) IS NULL THEN v_dep_time := ''; END IF;
   END IF;
 
-  v_verify_status := coalesce(nullif(p_log->>'verification_status', ''), 'admin_entry');
+  v_verify_status := coalesce(
+    nullif(p_log->>'verification_status', ''),
+    CASE WHEN v_has_existing THEN v_existing.verification_status ELSE 'admin_entry' END
+  );
   IF v_verify_status NOT IN ('pending', 'approved', 'rejected', 'admin_entry') THEN
     v_verify_status := 'admin_entry';
   END IF;
 
-  v_penalty_status := coalesce(nullif(p_log->>'penalty_status', ''), 'Yo''q');
-  IF v_penalty_status NOT IN ('Yo''q', 'Jarimaga tushdi', 'Qarz') THEN
-    v_penalty_status := 'Yo''q';
-  END IF;
-
-  v_punish_status := coalesce(nullif(p_log->>'punishment_status', ''), 'Talab etilmaydi');
-  IF v_punish_status NOT IN ('Talab etilmaydi', 'O''tamagan', 'O''tadi') THEN
-    v_punish_status := 'Talab etilmaydi';
-  END IF;
-
   INSERT INTO public.attendance_logs (
     user_id, work_date, status,
-    arrival_time, arrival_status, late_minutes, early_arrival_minutes,
-    departure_time, departure_status, early_minutes, late_departure_minutes,
+    arrival_time, departure_time,
+    scheduled_start, scheduled_end,
+    hourly_rate_snapshot, standard_hours_snapshot, overtime_multiplier_snapshot,
+    overtime_approved,
     verification_status, verified_by, verified_at, rejection_reason,
-    note, penalty_status, penalty_reason, punishment_status, extra_note,
-    scheduled_start, scheduled_end, updated_at
+    note, extra_note, updated_at
   )
   VALUES (
     v_user_id, v_work_date, v_status,
-    v_arr_time, v_arr_status, v_late_min, v_early_arr_min,
-    v_dep_time, v_dep_status, v_early_min, v_late_dep_min,
+    v_arr_time, v_dep_time,
+    v_sched_start, v_sched_end,
+    v_hourly_snap, v_std_hours_snap, v_ot_mult_snap,
+    v_ot_approved,
     v_verify_status,
     CASE WHEN v_verify_status IN ('approved', 'rejected') THEN v_admin.id ELSE NULL END,
     CASE WHEN v_verify_status IN ('approved', 'rejected') THEN now() ELSE NULL END,
     trim(coalesce(p_log->>'rejection_reason', '')),
     trim(coalesce(p_log->>'note', '')),
-    v_penalty_status,
-    trim(coalesce(p_log->>'penalty_reason', '')),
-    v_punish_status,
     trim(coalesce(p_log->>'extra_note', '')),
-    v_sched_start, v_sched_end, now()
+    now()
   )
   ON CONFLICT (user_id, work_date) DO UPDATE SET
     status = EXCLUDED.status,
     arrival_time = EXCLUDED.arrival_time,
-    arrival_status = EXCLUDED.arrival_status,
-    late_minutes = EXCLUDED.late_minutes,
-    early_arrival_minutes = EXCLUDED.early_arrival_minutes,
     departure_time = EXCLUDED.departure_time,
-    departure_status = EXCLUDED.departure_status,
-    early_minutes = EXCLUDED.early_minutes,
-    late_departure_minutes = EXCLUDED.late_departure_minutes,
+    check_out_at = CASE
+      WHEN EXCLUDED.departure_time <> '' AND public.attendance_logs.check_out_at IS NULL THEN now()
+      WHEN EXCLUDED.departure_time = '' THEN NULL
+      ELSE public.attendance_logs.check_out_at
+    END,
+    scheduled_start = EXCLUDED.scheduled_start,
+    scheduled_end = EXCLUDED.scheduled_end,
+    hourly_rate_snapshot = EXCLUDED.hourly_rate_snapshot,
+    standard_hours_snapshot = EXCLUDED.standard_hours_snapshot,
+    overtime_multiplier_snapshot = EXCLUDED.overtime_multiplier_snapshot,
+    overtime_approved = EXCLUDED.overtime_approved,
     verification_status = EXCLUDED.verification_status,
     verified_by = COALESCE(EXCLUDED.verified_by, public.attendance_logs.verified_by),
     verified_at = COALESCE(EXCLUDED.verified_at, public.attendance_logs.verified_at),
     rejection_reason = EXCLUDED.rejection_reason,
     note = EXCLUDED.note,
-    penalty_status = EXCLUDED.penalty_status,
-    penalty_reason = EXCLUDED.penalty_reason,
-    punishment_status = EXCLUDED.punishment_status,
     extra_note = EXCLUDED.extra_note,
-    scheduled_start = EXCLUDED.scheduled_start,
-    scheduled_end = EXCLUDED.scheduled_end,
     updated_at = now()
   RETURNING * INTO v_saved;
+
+  v_saved := public.recalculate_shift_payroll(v_saved.id);
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_user_id, 'attendance_logs', v_saved.id::text,
+    CASE WHEN v_has_existing THEN 'UPDATE' ELSE 'CREATE' END,
+    CASE WHEN v_has_existing THEN to_jsonb(v_existing) ELSE NULL END,
+    to_jsonb(v_saved),
+    coalesce(nullif(v_reason, ''), 'Smena qaydi saqlandi (' || v_work_date::text || ')')
+  );
 
   RETURN jsonb_build_object('ok', true, 'log', to_jsonb(v_saved));
 END;
 $$;
 
--- 6.9. Admin: Butun jamoani tez belgilash (Batch upsert)
+-- 6.10. Admin: Jamoaviy davomat belgilash
 CREATE OR REPLACE FUNCTION public.rpc_admin_batch_upsert_logs(
   p_session_token text,
   p_entries jsonb
@@ -2167,7 +3042,7 @@ BEGIN
 END;
 $$;
 
--- 6.10. Admin: Xodim yuborgan selfini tasdiqlash yoki rad etish
+-- 6.11. Admin: Selfi tasdiqlash yoki rad etish (+ Audit)
 CREATE OR REPLACE FUNCTION public.rpc_admin_verify_selfie(
   p_session_token text,
   p_log_id uuid,
@@ -2181,12 +3056,18 @@ SET search_path = public, extensions
 AS $$
 DECLARE
   v_admin public.users%ROWTYPE;
+  v_old public.attendance_logs%ROWTYPE;
   v_saved public.attendance_logs%ROWTYPE;
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
 
   IF p_decision NOT IN ('approved', 'rejected', 'pending') THEN
     RAISE EXCEPTION 'Noto''g''ri qaror: %', p_decision;
+  END IF;
+
+  SELECT * INTO v_old FROM public.attendance_logs WHERE id = p_log_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Davomat yozuvi topilmadi.';
   END IF;
 
   UPDATE public.attendance_logs
@@ -2198,33 +3079,527 @@ BEGIN
   WHERE id = p_log_id
   RETURNING * INTO v_saved;
 
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Davomat yozuvi topilmadi.';
-  END IF;
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_saved.user_id, 'attendance_logs', v_saved.id::text, 'VERIFY',
+    jsonb_build_object('verification_status', v_old.verification_status),
+    jsonb_build_object('verification_status', v_saved.verification_status, 'rejection_reason', v_saved.rejection_reason),
+    coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Selfi tekshiruvi: ' || p_decision)
+  );
 
   RETURN jsonb_build_object('ok', true, 'log', to_jsonb(v_saved));
 END;
 $$;
 
--- 6.11. Admin: Davomat yozuvini o'chirish
+-- 6.12. Admin: Smena yozuvini o'chirish (+ Period Lock + Audit)
+DROP FUNCTION IF EXISTS public.rpc_admin_delete_log(text, uuid);
 CREATE OR REPLACE FUNCTION public.rpc_admin_delete_log(
   p_session_token text,
-  p_log_id uuid
+  p_log_id uuid,
+  p_reason text DEFAULT ''
 )
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_old public.attendance_logs%ROWTYPE;
 BEGIN
-  PERFORM public.require_session_user(p_session_token, true);
+  v_admin := public.require_session_user(p_session_token, true);
+
+  SELECT * INTO v_old FROM public.attendance_logs WHERE id = p_log_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_old.work_date);
+
   DELETE FROM public.attendance_logs WHERE id = p_log_id;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_old.user_id, 'attendance_logs', v_old.id::text, 'DELETE',
+    to_jsonb(v_old), NULL, coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Smena yozuvi o''chirildi')
+  );
+
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
+-- 6.13. Admin: Vaqtinchalik chiqish (Mid-Shift Exit) qo'shish/tahrirlash (+ Recalculate + Audit)
+CREATE OR REPLACE FUNCTION public.rpc_admin_save_shift_exit(
+  p_session_token text,
+  p_exit jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_settings public.settings%ROWTYPE;
+  v_emp public.users%ROWTYPE;
+  v_log public.attendance_logs%ROWTYPE;
+  v_old public.shift_exits%ROWTYPE;
+  v_saved public.shift_exits%ROWTYPE;
+  v_has_old boolean := false;
+  v_id uuid := NULL;
+  v_att_id uuid := NULL;
+  v_user_id uuid;
+  v_work_date date;
+  v_exit_time text := trim(coalesce(p_exit->>'exit_time', ''));
+  v_return_time text := trim(coalesce(p_exit->>'return_time', ''));
+  v_start_m integer;
+  v_end_m integer;
+  v_dur integer := 0;
+  v_is_paid boolean := coalesce((p_exit->>'is_paid')::boolean, false);
+  v_status text := coalesce(nullif(trim(coalesce(p_exit->>'status', '')), ''), 'approved');
+  v_reason_txt text := trim(coalesce(p_exit->>'reason', ''));
+  v_audit_reason text := trim(coalesce(p_exit->>'audit_reason', ''));
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  SELECT * INTO v_settings FROM public.settings WHERE id = 1;
+
+  IF coalesce(p_exit->>'id', '') <> '' THEN
+    v_id := (p_exit->>'id')::uuid;
+    SELECT * INTO v_old FROM public.shift_exits WHERE id = v_id LIMIT 1;
+    v_has_old := FOUND;
+  END IF;
+
+  IF coalesce(p_exit->>'attendance_id', '') <> '' THEN
+    v_att_id := (p_exit->>'attendance_id')::uuid;
+    SELECT * INTO v_log FROM public.attendance_logs WHERE id = v_att_id LIMIT 1;
+  END IF;
+
+  IF v_log.id IS NOT NULL THEN
+    v_user_id := v_log.user_id;
+    v_work_date := v_log.work_date;
+  ELSE
+    v_user_id := (p_exit->>'user_id')::uuid;
+    v_work_date := (p_exit->>'work_date')::date;
+    SELECT * INTO v_log FROM public.attendance_logs WHERE user_id = v_user_id AND work_date = v_work_date LIMIT 1;
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_work_date);
+
+  IF v_log.id IS NULL THEN
+    SELECT * INTO v_emp FROM public.users WHERE id = v_user_id LIMIT 1;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Xodim topilmadi.';
+    END IF;
+
+    INSERT INTO public.attendance_logs (
+      user_id, work_date, status, scheduled_start, scheduled_end,
+      hourly_rate_snapshot, standard_hours_snapshot, overtime_multiplier_snapshot,
+      verification_status
+    )
+    VALUES (
+      v_user_id, v_work_date, 'Ishda', v_settings.work_start, v_settings.work_end,
+      coalesce(v_emp.hourly_rate_uzs, v_settings.default_hourly_rate_uzs, 25000),
+      coalesce(v_emp.standard_daily_hours, v_settings.default_daily_hours, 9.00),
+      coalesce(v_emp.overtime_multiplier, v_settings.default_overtime_multiplier, 1.00),
+      'admin_entry'
+    )
+    RETURNING * INTO v_log;
+  END IF;
+
+  v_start_m := public.parse_hhmm_minutes(v_exit_time, NULL);
+  IF v_start_m IS NULL THEN
+    RAISE EXCEPTION 'Chiqish vaqtini HH:MM ko''rinishida to''g''ri kiriting.';
+  END IF;
+
+  IF v_return_time <> '' THEN
+    v_end_m := public.parse_hhmm_minutes(v_return_time, NULL);
+    IF v_end_m IS NULL THEN
+      RAISE EXCEPTION 'Qaytish vaqtini HH:MM ko''rinishida to''g''ri kiriting.';
+    END IF;
+    v_dur := CASE WHEN v_end_m >= v_start_m THEN v_end_m - v_start_m ELSE (v_end_m + 1440) - v_start_m END;
+  ELSE
+    v_dur := 0;
+  END IF;
+
+  IF v_status NOT IN ('pending', 'approved', 'rejected') THEN
+    v_status := 'approved';
+  END IF;
+
+  IF v_id IS NOT NULL AND v_has_old THEN
+    UPDATE public.shift_exits
+    SET exit_time = v_exit_time,
+        return_time = v_return_time,
+        duration_minutes = v_dur,
+        reason = v_reason_txt,
+        is_paid = v_is_paid,
+        status = v_status,
+        approved_by = v_admin.id,
+        approved_at = now(),
+        updated_at = now()
+    WHERE id = v_id
+    RETURNING * INTO v_saved;
+  ELSE
+    INSERT INTO public.shift_exits (
+      attendance_id, user_id, work_date, exit_time, return_time,
+      duration_minutes, reason, is_paid, status, approved_by, approved_at
+    )
+    VALUES (
+      v_log.id, v_user_id, v_work_date, v_exit_time, v_return_time,
+      v_dur, v_reason_txt, v_is_paid, v_status, v_admin.id, now()
+    )
+    RETURNING * INTO v_saved;
+  END IF;
+
+  v_log := public.recalculate_shift_payroll(v_log.id);
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_user_id, 'shift_exits', v_saved.id::text,
+    CASE WHEN v_has_old THEN 'UPDATE' ELSE 'CREATE' END,
+    CASE WHEN v_has_old THEN to_jsonb(v_old) ELSE NULL END,
+    to_jsonb(v_saved),
+    coalesce(nullif(v_audit_reason, ''), CASE WHEN v_is_paid THEN 'To''lanadigan ruxsat saqlandi' ELSE 'To''lanmaydigan chiqish saqlandi' END)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'exit', to_jsonb(v_saved), 'log', to_jsonb(v_log));
+END;
+$$;
+
+-- 6.14. Admin: Vaqtinchalik chiqishni o'chirish (+ Recalculate + Audit)
+CREATE OR REPLACE FUNCTION public.rpc_admin_delete_shift_exit(
+  p_session_token text,
+  p_exit_id uuid,
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_old public.shift_exits%ROWTYPE;
+  v_log public.attendance_logs%ROWTYPE;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+
+  SELECT * INTO v_old FROM public.shift_exits WHERE id = p_exit_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_old.work_date);
+
+  DELETE FROM public.shift_exits WHERE id = p_exit_id;
+  v_log := public.recalculate_shift_payroll(v_old.attendance_id);
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_old.user_id, 'shift_exits', v_old.id::text, 'DELETE',
+    to_jsonb(v_old), NULL, coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Vaqtincha chiqish o''chirildi')
+  );
+
+  RETURN jsonb_build_object('ok', true, 'log', to_jsonb(v_log));
+END;
+$$;
+
+-- 6.15. Admin: Qo'shimcha vazifa mukofoti (Task Reward) qo'shish/tahrirlash (+ Audit + Period Lock)
+CREATE OR REPLACE FUNCTION public.rpc_admin_save_task_reward(
+  p_session_token text,
+  p_reward jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_id uuid := NULL;
+  v_old public.task_rewards%ROWTYPE;
+  v_saved public.task_rewards%ROWTYPE;
+  v_has_old boolean := false;
+  v_user_id uuid := (p_reward->>'user_id')::uuid;
+  v_work_date date := (p_reward->>'work_date')::date;
+  v_title text := trim(coalesce(p_reward->>'task_title', ''));
+  v_amount bigint;
+  v_note text := trim(coalesce(p_reward->>'note', ''));
+  v_reason text := trim(coalesce(p_reward->>'audit_reason', ''));
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  PERFORM public.assert_date_unlocked(v_work_date);
+
+  IF char_length(v_title) < 2 THEN
+    RAISE EXCEPTION 'Vazifa nomini kiriting.';
+  END IF;
+
+  IF trim(coalesce(p_reward->>'amount_uzs', '')) !~ '^\d+$' THEN
+    RAISE EXCEPTION 'Mukofot summasini so''mda to''g''ri kiriting.';
+  END IF;
+  v_amount := (p_reward->>'amount_uzs')::bigint;
+
+  IF coalesce(p_reward->>'id', '') <> '' THEN
+    v_id := (p_reward->>'id')::uuid;
+    SELECT * INTO v_old FROM public.task_rewards WHERE id = v_id LIMIT 1;
+    v_has_old := FOUND;
+  END IF;
+
+  IF v_id IS NOT NULL AND v_has_old THEN
+    UPDATE public.task_rewards
+    SET user_id = v_user_id,
+        work_date = v_work_date,
+        task_title = v_title,
+        amount_uzs = v_amount,
+        note = v_note,
+        approved_by = v_admin.id,
+        updated_at = now()
+    WHERE id = v_id
+    RETURNING * INTO v_saved;
+  ELSE
+    INSERT INTO public.task_rewards (
+      user_id, work_date, task_title, amount_uzs, note, approved_by
+    )
+    VALUES (
+      v_user_id, v_work_date, v_title, v_amount, v_note, v_admin.id
+    )
+    RETURNING * INTO v_saved;
+  END IF;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_user_id, 'task_rewards', v_saved.id::text,
+    CASE WHEN v_has_old THEN 'UPDATE' ELSE 'CREATE' END,
+    CASE WHEN v_has_old THEN to_jsonb(v_old) ELSE NULL END,
+    to_jsonb(v_saved),
+    coalesce(nullif(v_reason, ''), 'Qo''shimcha vazifa mukofoti: ' || v_title)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'reward', to_jsonb(v_saved));
+END;
+$$;
+
+-- 6.16. Admin: Vazifa mukofotini o'chirish
+CREATE OR REPLACE FUNCTION public.rpc_admin_delete_task_reward(
+  p_session_token text,
+  p_reward_id uuid,
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_old public.task_rewards%ROWTYPE;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+
+  SELECT * INTO v_old FROM public.task_rewards WHERE id = p_reward_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_old.work_date);
+  DELETE FROM public.task_rewards WHERE id = p_reward_id;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_old.user_id, 'task_rewards', v_old.id::text, 'DELETE',
+    to_jsonb(v_old), NULL, coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Vazifa mukofoti o''chirildi')
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- 6.17. Admin: Bonus yoki Jarima qo'shish/tahrirlash (+ Audit + Period Lock)
+CREATE OR REPLACE FUNCTION public.rpc_admin_save_adjustment(
+  p_session_token text,
+  p_adj jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_id uuid := NULL;
+  v_old public.payroll_adjustments%ROWTYPE;
+  v_saved public.payroll_adjustments%ROWTYPE;
+  v_has_old boolean := false;
+  v_user_id uuid := (p_adj->>'user_id')::uuid;
+  v_work_date date := (p_adj->>'work_date')::date;
+  v_kind text := trim(coalesce(p_adj->>'kind', 'penalty'));
+  v_title text := trim(coalesce(p_adj->>'title', ''));
+  v_amount bigint;
+  v_note text := trim(coalesce(p_adj->>'note', ''));
+  v_reason text := trim(coalesce(p_adj->>'audit_reason', ''));
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  PERFORM public.assert_date_unlocked(v_work_date);
+
+  IF v_kind NOT IN ('bonus', 'penalty') THEN
+    RAISE EXCEPTION 'Noto''g''ri tur: % (bonus yoki penalty bo''lishi kerak).', v_kind;
+  END IF;
+
+  IF char_length(v_title) < 2 THEN
+    RAISE EXCEPTION 'Bonus yoki jarima sababini kiriting.';
+  END IF;
+
+  IF trim(coalesce(p_adj->>'amount_uzs', '')) !~ '^\d+$' THEN
+    RAISE EXCEPTION 'Summani so''mda to''g''ri kiriting.';
+  END IF;
+  v_amount := (p_adj->>'amount_uzs')::bigint;
+
+  IF coalesce(p_adj->>'id', '') <> '' THEN
+    v_id := (p_adj->>'id')::uuid;
+    SELECT * INTO v_old FROM public.payroll_adjustments WHERE id = v_id LIMIT 1;
+    v_has_old := FOUND;
+  END IF;
+
+  IF v_id IS NOT NULL AND v_has_old THEN
+    UPDATE public.payroll_adjustments
+    SET user_id = v_user_id,
+        work_date = v_work_date,
+        kind = v_kind,
+        title = v_title,
+        amount_uzs = v_amount,
+        note = v_note,
+        approved_by = v_admin.id,
+        updated_at = now()
+    WHERE id = v_id
+    RETURNING * INTO v_saved;
+  ELSE
+    INSERT INTO public.payroll_adjustments (
+      user_id, work_date, kind, title, amount_uzs, note, approved_by
+    )
+    VALUES (
+      v_user_id, v_work_date, v_kind, v_title, v_amount, v_note, v_admin.id
+    )
+    RETURNING * INTO v_saved;
+  END IF;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_user_id, 'payroll_adjustments', v_saved.id::text,
+    CASE WHEN v_has_old THEN 'UPDATE' ELSE 'CREATE' END,
+    CASE WHEN v_has_old THEN to_jsonb(v_old) ELSE NULL END,
+    to_jsonb(v_saved),
+    coalesce(nullif(v_reason, ''), (CASE WHEN v_kind = 'bonus' THEN 'Bonus: ' ELSE 'Jarima: ' END) || v_title)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'adjustment', to_jsonb(v_saved));
+END;
+$$;
+
+-- 6.18. Admin: Bonus yoki Jarimani o'chirish
+CREATE OR REPLACE FUNCTION public.rpc_admin_delete_adjustment(
+  p_session_token text,
+  p_adj_id uuid,
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_old public.payroll_adjustments%ROWTYPE;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+
+  SELECT * INTO v_old FROM public.payroll_adjustments WHERE id = p_adj_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_old.work_date);
+  DELETE FROM public.payroll_adjustments WHERE id = p_adj_id;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_old.user_id, 'payroll_adjustments', v_old.id::text, 'DELETE',
+    to_jsonb(v_old), NULL, coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Bonus/jarima o''chirildi')
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- 6.19. Admin: Hisob-kitob davrini Qulflash / To'landi deb belgilash / Ochish (Period Lock)
+CREATE OR REPLACE FUNCTION public.rpc_admin_set_period_status(
+  p_session_token text,
+  p_period_key text,
+  p_status text,
+  p_note text DEFAULT '',
+  p_snapshot jsonb DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_key text := trim(coalesce(p_period_key, ''));
+  v_start date;
+  v_end date;
+  v_old public.pay_periods%ROWTYPE;
+  v_saved public.pay_periods%ROWTYPE;
+  v_has_old boolean := false;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+
+  IF v_key !~ '^\d{4}-\d{2}$' THEN
+    RAISE EXCEPTION 'Davr kaliti YYYY-MM formatida bo''lishi kerak (masalan: 2027-01).';
+  END IF;
+
+  IF p_status NOT IN ('OPEN', 'LOCKED', 'PAID') THEN
+    RAISE EXCEPTION 'Noto''g''ri davr holati: %', p_status;
+  END IF;
+
+  v_start := (v_key || '-01')::date;
+  v_end := (v_start + interval '1 month - 1 day')::date;
+
+  SELECT * INTO v_old FROM public.pay_periods WHERE period_key = v_key LIMIT 1;
+  v_has_old := FOUND;
+
+  INSERT INTO public.pay_periods (
+    period_key, start_date, end_date, status, locked_by, locked_at, paid_at, snapshot_totals, note, updated_at
+  )
+  VALUES (
+    v_key, v_start, v_end, p_status,
+    CASE WHEN p_status IN ('LOCKED', 'PAID') THEN v_admin.id ELSE NULL END,
+    CASE WHEN p_status IN ('LOCKED', 'PAID') THEN now() ELSE NULL END,
+    CASE WHEN p_status = 'PAID' THEN now() ELSE NULL END,
+    CASE WHEN p_status IN ('LOCKED', 'PAID') THEN p_snapshot ELSE NULL END,
+    trim(coalesce(p_note, '')),
+    now()
+  )
+  ON CONFLICT (period_key) DO UPDATE SET
+    status = EXCLUDED.status,
+    locked_by = CASE WHEN EXCLUDED.status IN ('LOCKED', 'PAID') THEN v_admin.id ELSE NULL END,
+    locked_at = CASE
+      WHEN EXCLUDED.status IN ('LOCKED', 'PAID') THEN coalesce(public.pay_periods.locked_at, now())
+      ELSE NULL
+    END,
+    paid_at = CASE WHEN EXCLUDED.status = 'PAID' THEN now() ELSE NULL END,
+    snapshot_totals = CASE
+      WHEN EXCLUDED.status IN ('LOCKED', 'PAID') THEN coalesce(EXCLUDED.snapshot_totals, public.pay_periods.snapshot_totals)
+      ELSE public.pay_periods.snapshot_totals
+    END,
+    note = EXCLUDED.note,
+    updated_at = now()
+  RETURNING * INTO v_saved;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, NULL, 'pay_periods', v_key, p_status,
+    CASE WHEN v_has_old THEN to_jsonb(v_old) - 'snapshot_totals' ELSE NULL END,
+    to_jsonb(v_saved) - 'snapshot_totals',
+    coalesce(nullif(trim(coalesce(p_note, '')), ''), 'Hisob-kitob davri holati: ' || p_status)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'period', to_jsonb(v_saved));
+END;
+$$;
+
 -- ============================================================================
--- 7. RUXSATLAR (Grants — faqat ruxsat etilgan RPC funksiyalar ochiq)
+-- 7. RUXSATLAR (Grants — faqat ruxsat etilgan RPC funksiyalar)
 -- ============================================================================
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
@@ -2234,6 +3609,7 @@ GRANT EXECUTE ON FUNCTION
   public.parse_hhmm_minutes(text, integer),
   public.calculate_distance_meters(double precision, double precision, double precision, double precision),
   public.get_server_now(),
+  public.rpc_health_ping(),
   public.rpc_auth_status(),
   public.rpc_bootstrap_admin(uuid, text, bigint, text, text, text, text),
   public.rpc_auth_telegram_webapp(text),
@@ -2245,6 +3621,7 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_set_own_pin(text, text, text),
   public.rpc_get_workspace_data(text, date, date),
   public.rpc_employee_submit_check(text, text, text, double precision, double precision, text),
+  public.rpc_employee_log_exit(text, text, text, uuid),
   public.rpc_admin_save_settings(text, jsonb),
   public.rpc_admin_save_user(text, jsonb),
   public.rpc_admin_delete_user(text, uuid),
@@ -2253,7 +3630,14 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_admin_upsert_log(text, jsonb),
   public.rpc_admin_batch_upsert_logs(text, jsonb),
   public.rpc_admin_verify_selfie(text, uuid, text, text),
-  public.rpc_admin_delete_log(text, uuid)
+  public.rpc_admin_delete_log(text, uuid, text),
+  public.rpc_admin_save_shift_exit(text, jsonb),
+  public.rpc_admin_delete_shift_exit(text, uuid, text),
+  public.rpc_admin_save_task_reward(text, jsonb),
+  public.rpc_admin_delete_task_reward(text, uuid, text),
+  public.rpc_admin_save_adjustment(text, jsonb),
+  public.rpc_admin_delete_adjustment(text, uuid, text),
+  public.rpc_admin_set_period_status(text, text, text, text, jsonb)
 TO anon, authenticated;
 
 -- ============================================================================

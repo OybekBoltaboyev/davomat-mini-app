@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "noImplicitThis": false,
+    "skipLibCheck": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "types.d.ts",
+    "config.js",
+    "payroll.js",
+    "realtime.js",
+    "app.js",
+    "api/*.js"
+  ],
+  "exclude": [
+    "node_modules",
+    "public"
+  ]
+}

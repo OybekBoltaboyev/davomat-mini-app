@@ -1,46 +1,46 @@
 /* ============================================================================
-   Davomat Nazorati v3 — Asosiy Ilova Mantig'i (Vanilla JS)
-   - Telegram ID Avtorizatsiya tizimi:
-     1) Telegram Mini App initData (kriptografik HMAC-SHA256 + 256-bit sessiya)
-     2) Veb-brauzer uchun Telegram ID + bcrypt PIN/Parol
-     3) Birinchi Administratorni sozlash ustasi (Bootstrap Wizard)
-     4) 6-xonali bog'lash kodi va Qo'shilish so'rovi (mavjud xodimga biriktirish)
-   - CORS xatolarisiz standart Supabase RPC + Storage arxitekturasi
-   - Old kamera Selfi (<800px, ~50-90 KB JPEG) + Server vaqti + GPS Geofencing
-   - Admin kunlik nazorat, jamoaviy tez belgilash, jarima/jazo, hisobot va CSV/JSON
+   Davomat Nazorati v4 — Ish haqi (Payroll), HR Katalog, Audit va Realtime Ilova
+   - Telegram ID Auth (HMAC-SHA256 initData + 256-bit sessiya + bcrypt PIN + 6-xonali kod)
+   - Faqat jonli old kamera selfi (getUserMedia + LocationManager + oqimni saqlash)
+   - Shaffof Ish haqi hisob-kitobi: Me'yoriy soat, Overtime, Vaqtincha chiqishlar
+     (to'lanadigan/to'lanmaydigan), Vazifa mukofotlari, Bonus va Jarimalar (UZS)
+   - Xodim HR profili + Arxivlash + Davr Qulfi (OPEN / LOCKED / PAID) + Audit Jurnali
+   - Supabase Realtime WebSocket (PostgreSQL Changes) — qayta yuklashsiz jonli yangilanish
    ============================================================================ */
 
 (function () {
   'use strict';
 
-  // Boshlang'ich 13 nafar jamoa a'zosi
+  const P = window.PayrollEngine;
+  const RT = window.RealtimeSync;
+
   const INITIAL_TEAM = [
-    { full_name: 'Otabek', role: 'admin' },
-    { full_name: 'Azizbek', role: 'employee' },
-    { full_name: 'Ahrorbek', role: 'employee' },
-    { full_name: 'Ğofurjon', role: 'employee' },
-    { full_name: 'Oybek', role: 'employee' },
-    { full_name: 'Muzaffar', role: 'employee' },
-    { full_name: 'Jörabek', role: 'employee' },
-    { full_name: 'Suhbatjon', role: 'employee' },
-    { full_name: 'Sardor', role: 'employee' },
-    { full_name: 'Ixtiyor', role: 'employee' },
-    { full_name: 'Ganjavoy', role: 'employee' },
-    { full_name: 'Mirzobek', role: 'employee' },
-    { full_name: 'Oşpaz', role: 'employee' },
+    { full_name: 'Otabek', role: 'admin', position_title: 'Administrator', rate: 35000 },
+    { full_name: 'Azizbek', role: 'employee', position_title: 'Katta sotuvchi', rate: 28000 },
+    { full_name: 'Ahrorbek', role: 'employee', position_title: 'Sotuvchi', rate: 25000 },
+    { full_name: 'Ğofurjon', role: 'employee', position_title: 'Omborchi', rate: 26000 },
+    { full_name: 'Oybek', role: 'admin', position_title: 'Boshqaruvchi', rate: 35000 },
+    { full_name: 'Muzaffar', role: 'employee', position_title: 'Sotuvchi', rate: 25000 },
+    { full_name: 'Jörabek', role: 'employee', position_title: 'Yetkazib beruvchi', rate: 24000 },
+    { full_name: 'Suhbatjon', role: 'employee', position_title: 'Kassir', rate: 27000 },
+    { full_name: 'Sardor', role: 'employee', position_title: 'Sotuvchi', rate: 25000 },
+    { full_name: 'Ixtiyor', role: 'employee', position_title: 'Yordamchi', rate: 22000 },
+    { full_name: 'Ganjavoy', role: 'employee', position_title: 'Usta', rate: 30000 },
+    { full_name: 'Mirzobek', role: 'employee', position_title: 'Sotuvchi', rate: 25000 },
+    { full_name: 'Oşpaz', role: 'employee', position_title: 'Bosh oshpaz', rate: 28000 },
   ];
 
   const STORAGE_KEYS = {
     SESSION_TOKEN: 'davomat_v3_session_token',
     CUSTOM_SUPABASE: 'davomat_v3_custom_supabase',
     THEME: 'davomat_v3_theme',
-    DEMO_DB: 'davomat_v3_demo_db',
+    DEMO_DB: 'davomat_v4_demo_db',
   };
 
   const DEFAULT_SETTINGS = {
     id: 1,
-    work_start: '08:45',
-    work_end: '18:30',
+    work_start: '09:00',
+    work_end: '18:00',
     timezone: 'Asia/Tashkent',
     office_name: 'Asosiy ishxona',
     office_lat: 41.311081,
@@ -48,14 +48,23 @@
     geofence_radius_m: 100,
     require_gps: false,
     auto_approve_users: false,
+    default_hourly_rate_uzs: 25000,
+    default_daily_hours: 9,
+    default_overtime_multiplier: 1.0,
+    max_shift_hours: 14,
+    admin_telegram_ids: /** @type {number[]} */ ([]),
+    bot_token_configured: false,
   };
 
   const state = {
     mode: 'loading', // 'loading' | 'setup' | 'supabase' | 'demo'
-    configSource: 'none', // 'vercel_api' | 'config_js' | 'browser_saved' | 'none'
+    configSource: 'none',
     supabaseUrl: '',
     supabaseAnonKey: '',
+    supabaseClient: null,
     adapter: null,
+    realtime: null,
+    rtStatus: 'offline',
 
     sessionToken: '',
     authMethod: '',
@@ -69,7 +78,15 @@
     me: null,
     users: [],
     logs: [],
+    shiftExits: [],
+    taskRewards: [],
+    payrollAdjustments: [],
+    payPeriods: [],
+    auditLogs: [],
     settings: { ...DEFAULT_SETTINGS },
+
+    loadedFromDate: '',
+    loadedToDate: '',
 
     serverBaseTs: Date.now(),
     clientBaseTs: Date.now(),
@@ -82,30 +99,45 @@
     // Filtrlar va UI holati
     dailyDate: '',
     dailyFilter: 'all',
-    empRange: 'month',
-    reportRange: 'month',
+
+    empPeriodMode: 'current_month', // 'current_month' | 'prev_month' | 'custom'
+    empFromDate: '',
+    empToDate: '',
+
+    reportRange: 'current_month', // 'current_month' | 'prev_month' | 'week' | 'custom'
     reportView: 'card',
 
-    // Modal kontekstlari
+    teamFilter: 'active',
+    journalTab: 'shifts', // 'shifts' | 'extras' | 'audit'
+
+    // Kamera va modallar konteksti
     cameraStream: null,
     cameraAction: null,
     cameraGpsPromise: null,
     lastGps: null,
     tgLocationReady: false,
-    pendingSelfie: null, // { action, blob, dataUrl, sizeKb, lat, lng, distanceMeters, gpsError }
+    pendingSelfie: null,
+
     inspectingLogId: null,
     inspectKind: 'in',
     editingLogId: null,
     editingUserId: null,
+    editingExitId: null,
+    editingRewardId: null,
+    editingAdjustmentId: null,
+    inspectingEmployeeId: null,
     inviteModalData: null,
     pendingContextTgId: '',
   };
 
-  // DOM qisqartma
+  /**
+   * @param {string} id
+   * @returns {any}
+   */
   const $ = (id) => document.getElementById(id);
 
   // ==========================================================================
-  // 1. YORDAMCHI FUNKSIYALAR (Vaqt, Masofa, Formatlash, Rasm Siqish, CSV)
+  // 1. YORDAMCHI FUNKSIYALAR (Vaqt, Sana, Formatlash, Kamera, GPS)
   // ==========================================================================
 
   function escapeHtml(val) {
@@ -135,7 +167,48 @@
       .replace(/\/+$/, '');
   }
 
-  function formatTzParts(dateObj, tz) {
+  function showToast(message, type = 'info') {
+    const wrap = $('toastContainer');
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = `toast ${type === 'error' ? 'is-error' : type === 'success' ? 'is-success' : ''}`;
+    el.textContent = message;
+    wrap.appendChild(el);
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3400);
+  }
+
+  async function copyToClipboard(text, okMsg = 'Nusxalandi!') {
+    try {
+      await navigator.clipboard.writeText(String(text || ''));
+      showToast(okMsg, 'success');
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = String(text || '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      showToast(okMsg, 'success');
+    }
+  }
+
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function formatTzParts(dateObj, tz = 'Asia/Tashkent') {
     try {
       const fmt = new Intl.DateTimeFormat('en-CA', {
         timeZone: tz || 'Asia/Tashkent',
@@ -147,17 +220,23 @@
         hour12: false,
       });
       const parts = {};
-      for (const p of fmt.formatToParts(dateObj)) {
+      fmt.formatToParts(dateObj).forEach((p) => {
         parts[p.type] = p.value;
-      }
+      });
       const hh = parts.hour === '24' ? '00' : parts.hour;
       return {
         date: `${parts.year}-${parts.month}-${parts.day}`,
         time: `${hh}:${parts.minute}`,
       };
     } catch (_) {
-      const iso = dateObj.toISOString();
-      return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+      const utcMs = dateObj.getTime() + dateObj.getTimezoneOffset() * 60000;
+      const tash = new Date(utcMs + 5 * 3600000);
+      const y = tash.getFullYear();
+      const m = String(tash.getMonth() + 1).padStart(2, '0');
+      const d = String(tash.getDate()).padStart(2, '0');
+      const hh = String(tash.getHours()).padStart(2, '0');
+      const mm = String(tash.getMinutes()).padStart(2, '0');
+      return { date: `${y}-${m}-${d}`, time: `${hh}:${mm}` };
     }
   }
 
@@ -169,42 +248,54 @@
         state.clientBaseTs = Date.now();
       }
     }
-    tickServerClock();
+    const nowDate = new Date(state.serverBaseTs + (Date.now() - state.clientBaseTs));
+    const parts = formatTzParts(nowDate, (serverNow && serverNow.timezone) || state.settings.timezone || 'Asia/Tashkent');
+    state.serverDate = (serverNow && serverNow.local_date) || parts.date;
+    state.serverTime = (serverNow && serverNow.local_time) || parts.time;
   }
 
-  function getLiveServerDateObj() {
+  function tickClock() {
     const elapsed = Date.now() - state.clientBaseTs;
-    return new Date(state.serverBaseTs + elapsed);
-  }
-
-  function tickServerClock() {
-    const parts = formatTzParts(getLiveServerDateObj(), state.settings.timezone || 'Asia/Tashkent');
+    const cur = new Date(state.serverBaseTs + elapsed);
+    const parts = formatTzParts(cur, state.settings.timezone || 'Asia/Tashkent');
     state.serverDate = parts.date;
     state.serverTime = parts.time;
-    if (!state.dailyDate) state.dailyDate = parts.date;
-
-    const empTimeEl = $('empTimeMetric');
-    if (empTimeEl) empTimeEl.textContent = parts.time;
-    const empDateEl = $('empDateMetric');
-    if (empDateEl) empDateEl.textContent = formatDateShortUz(parts.date);
-
-    updateHeaderBar();
+    const timeMetric = $('empTimeMetric');
+    if (timeMetric) timeMetric.textContent = state.serverTime;
+    if (state.me) updateHeaderSubtitleOnly();
   }
 
   function shiftDateISO(isoDate, deltaDays) {
-    const [y, m, d] = String(isoDate).split('-').map(Number);
+    if (!isoDate) return '';
+    const [y, m, d] = isoDate.split('-').map(Number);
     const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
     return dt.toISOString().slice(0, 10);
   }
 
   function startOfMonthISO(isoDate) {
-    return `${String(isoDate).slice(0, 7)}-01`;
+    if (!isoDate) return '';
+    return `${isoDate.slice(0, 7)}-01`;
+  }
+
+  function endOfMonthISO(isoDate) {
+    if (!isoDate) return '';
+    const [y, m] = isoDate.split('-').map(Number);
+    const last = new Date(Date.UTC(y, m, 0));
+    return last.toISOString().slice(0, 10);
+  }
+
+  function prevMonthRangeISO(isoDate) {
+    if (!isoDate) return { start: '', end: '', key: '' };
+    const [y, m] = isoDate.split('-').map(Number);
+    const prevLast = new Date(Date.UTC(y, (m || 1) - 1, 0));
+    const end = prevLast.toISOString().slice(0, 10);
+    const start = `${end.slice(0, 7)}-01`;
+    return { start, end, key: end.slice(0, 7) };
   }
 
   function formatDateShortUz(isoDate) {
     if (!isoDate) return '—';
-    const [y, m, d] = String(isoDate).split('-');
-    if (!d) return isoDate;
+    const [y, m, d] = isoDate.split('-');
     return `${d}.${m}.${y}`;
   }
 
@@ -221,111 +312,29 @@
     return `${d}-${months[(m || 1) - 1] || ''}, ${y}`;
   }
 
-  function parseMinutes(hhmm) {
-    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
-    if (!m) return null;
-    const hh = Number(m[1]);
-    const mm = Number(m[2]);
-    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
-    return hh * 60 + mm;
+  function formatMonthKeyUz(periodKey) {
+    if (!periodKey || !/^\d{4}-\d{2}$/.test(periodKey)) return periodKey || '—';
+    const months = [
+      'Yanvar', 'Fevral', 'Mart', 'Aprel', 'May', 'Iyun',
+      'Iyul', 'Avgust', 'Sentabr', 'Oktabr', 'Noyabr', 'Dekabr',
+    ];
+    const [y, m] = periodKey.split('-').map(Number);
+    return `${months[(m || 1) - 1] || ''} ${y}`;
   }
 
-  function computeAttendanceMetrics(status, arrivalTime, departureTime, workStart, workEnd) {
-    if (status !== 'Ishda') {
-      return {
-        arrival_time: '',
-        arrival_status: '',
-        late_minutes: 0,
-        early_arrival_minutes: 0,
-        departure_time: '',
-        departure_status: '',
-        early_minutes: 0,
-        late_departure_minutes: 0,
-      };
-    }
-    const startMin = parseMinutes(workStart) ?? 525;
-    const endMin = parseMinutes(workEnd) ?? 1110;
-    const arrMin = parseMinutes(arrivalTime);
-    const depMin = parseMinutes(departureTime);
-
-    let lateMinutes = 0;
-    let earlyArrivalMinutes = 0;
-    let arrivalStatus = '';
-    if (arrMin !== null) {
-      lateMinutes = Math.max(0, arrMin - startMin);
-      earlyArrivalMinutes = Math.max(0, startMin - arrMin);
-      arrivalStatus =
-        lateMinutes > 0
-          ? 'Kech qoldi'
-          : earlyArrivalMinutes > 0
-          ? 'Erta keldi'
-          : 'Vaqtida';
-    }
-
-    let earlyMinutes = 0;
-    let lateDepartureMinutes = 0;
-    let departureStatus = '';
-    if (depMin !== null) {
-      earlyMinutes = Math.max(0, endMin - depMin);
-      lateDepartureMinutes = Math.max(0, depMin - endMin);
-      departureStatus =
-        earlyMinutes > 0
-          ? 'Erta ketdi'
-          : lateDepartureMinutes > 0
-          ? 'Kech ketdi'
-          : 'Vaqtida';
-    }
-
-    return {
-      arrival_time: arrMin !== null ? arrivalTime : '',
-      arrival_status: arrivalStatus,
-      late_minutes: lateMinutes,
-      early_arrival_minutes: earlyArrivalMinutes,
-      departure_time: depMin !== null ? departureTime : '',
-      departure_status: departureStatus,
-      early_minutes: earlyMinutes,
-      late_departure_minutes: lateDepartureMinutes,
-    };
+  function formatAuditTimestamp(isoTs) {
+    if (!isoTs) return '—';
+    const d = new Date(isoTs);
+    if (Number.isNaN(d.getTime())) return String(isoTs);
+    const p = formatTzParts(d, state.settings.timezone || 'Asia/Tashkent');
+    return `${formatDateShortUz(p.date)} ${p.time}`;
   }
 
-  function getLogEarlyArrivalMinutes(log) {
-    if (!log || log.status !== 'Ishda') return 0;
-    if (log.early_arrival_minutes !== undefined && log.early_arrival_minutes !== null) {
-      return Math.max(0, Number(log.early_arrival_minutes) || 0);
-    }
-    const arrMin = parseMinutes(log.arrival_time);
-    const startMin = parseMinutes(log.scheduled_start || state.settings.work_start);
-    if (arrMin === null || startMin === null) return 0;
-    return Math.max(0, startMin - arrMin);
-  }
-
-  function getLogLateDepartureMinutes(log) {
-    if (!log || log.status !== 'Ishda') return 0;
-    if (log.late_departure_minutes !== undefined && log.late_departure_minutes !== null) {
-      return Math.max(0, Number(log.late_departure_minutes) || 0);
-    }
-    const depMin = parseMinutes(log.departure_time);
-    const endMin = parseMinutes(log.scheduled_end || state.settings.work_end);
-    if (depMin === null || endMin === null) return 0;
-    return Math.max(0, depMin - endMin);
-  }
-
-  function renderArrivalTimingBadge(log, showOnTime = true) {
-    if (!log || log.status !== 'Ishda' || !log.arrival_time) return '';
-    const late = Number(log.late_minutes || 0);
-    const earlyIn = getLogEarlyArrivalMinutes(log);
-    if (late > 0) return `<span class="badge badge-amber tabular">Kech qoldi: +${late} daq</span>`;
-    if (earlyIn > 0) return `<span class="badge badge-blue tabular">Erta keldi: ${earlyIn} daq</span>`;
-    return showOnTime ? '<span class="badge badge-green">Vaqtida keldi</span>' : '';
-  }
-
-  function renderDepartureTimingBadge(log, showOnTime = true) {
-    if (!log || log.status !== 'Ishda' || !log.departure_time) return '';
-    const earlyOut = Number(log.early_minutes || 0);
-    const lateOut = getLogLateDepartureMinutes(log);
-    if (earlyOut > 0) return `<span class="badge badge-amber tabular">Erta ketdi: -${earlyOut} daq</span>`;
-    if (lateOut > 0) return `<span class="badge badge-blue tabular">Kech ketdi: +${lateOut} daq</span>`;
-    return showOnTime ? '<span class="badge badge-green">Vaqtida ketdi</span>' : '';
+  function getInitials(name) {
+    const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return 'XD';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[1][0]).toUpperCase();
   }
 
   function calculateDistanceMeters(lat1, lng1, lat2, lng2) {
@@ -346,63 +355,52 @@
     return `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
   }
 
-  function getInitials(name) {
-    const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
-    if (!parts.length) return '?';
-    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-    return (parts[0][0] + parts[1][0]).toUpperCase();
-  }
-
-  function showToast(message, kind = 'info') {
-    const wrap = $('toastContainer');
-    if (!wrap) return;
-    const el = document.createElement('div');
-    el.className = `toast ${kind === 'error' ? 'is-error' : kind === 'success' ? 'is-success' : ''}`;
-    el.textContent = message;
-    wrap.appendChild(el);
-    setTimeout(() => {
-      el.remove();
-    }, 3200);
-  }
-
-  async function copyToClipboard(text, successMsg = 'Nusxalandi!') {
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-      showToast(successMsg, 'success');
-    } catch (_) {
-      showToast('Nusxalab bo\'lmadi', 'error');
+  function computeTimingMetrics(status, arrivalTime, departureTime, workStart, workEnd) {
+    if (status !== 'Ishda') {
+      return {
+        arrival_time: '',
+        arrival_status: '',
+        late_minutes: 0,
+        early_arrival_minutes: 0,
+        departure_time: '',
+        departure_status: '',
+        early_minutes: 0,
+        late_departure_minutes: 0,
+      };
     }
-  }
+    const startMin = P.parseMinutes(workStart) ?? 540;
+    const endMin = P.parseMinutes(workEnd) ?? 1080;
+    const arrMin = P.parseMinutes(arrivalTime);
+    const depMin = P.parseMinutes(departureTime);
 
-  function downloadFile(filename, content, mimeType) {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }
-
-  function toCsvCell(val) {
-    const s = String(val ?? '');
-    if (/[",\n\r]/.test(s)) {
-      return `"${s.replace(/"/g, '""')}"`;
+    let lateMinutes = 0;
+    let earlyArrivalMinutes = 0;
+    let arrivalStatus = '';
+    if (arrMin !== null) {
+      lateMinutes = Math.max(0, arrMin - startMin);
+      earlyArrivalMinutes = Math.max(0, startMin - arrMin);
+      arrivalStatus = lateMinutes > 0 ? 'Kech qoldi' : earlyArrivalMinutes > 0 ? 'Erta keldi' : 'Vaqtida';
     }
-    return s;
+
+    let earlyMinutes = 0;
+    let lateDepartureMinutes = 0;
+    let departureStatus = '';
+    if (depMin !== null) {
+      earlyMinutes = Math.max(0, endMin - depMin);
+      lateDepartureMinutes = Math.max(0, depMin - endMin);
+      departureStatus = earlyMinutes > 0 ? 'Erta ketdi' : lateDepartureMinutes > 0 ? 'Kech ketdi' : 'Vaqtida';
+    }
+
+    return {
+      arrival_time: arrMin !== null ? arrivalTime : '',
+      arrival_status: arrivalStatus,
+      late_minutes: lateMinutes,
+      early_arrival_minutes: earlyArrivalMinutes,
+      departure_time: depMin !== null ? departureTime : '',
+      departure_status: departureStatus,
+      early_minutes: earlyMinutes,
+      late_departure_minutes: lateDepartureMinutes,
+    };
   }
 
   // Jonli kamera kadrini max 800px, ~50-100 KB JPEG qilib siqish
@@ -428,7 +426,6 @@
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, w, h);
-      // Old kamera ko'rinishini tabiiy (oyna effektisiz) saqlash
       ctx.drawImage(videoEl, 0, 0, w, h);
 
       const encodeAt = (quality, cb) => {
@@ -524,7 +521,6 @@
   }
 
   async function requestCurrentGps(timeoutMs = 8000, forceFresh = false) {
-    // 45 soniya ichida olingan GPS bo'lsa qayta so'ramaslik (ruxsat oynasini takrorlamaslik)
     if (!forceFresh && state.lastGps && Date.now() - state.lastGps.ts < 45000) {
       return {
         lat: state.lastGps.lat,
@@ -534,14 +530,12 @@
       };
     }
 
-    // 1) Telegram Mini App ichida bo'lsa — Telegram'ning doimiy saqlanuvchi LocationManager API'si
     const tgLoc = await requestTelegramLocationManager(Math.min(timeoutMs, 6500));
     if (tgLoc && tgLoc.lat !== null && tgLoc.lng !== null) {
       state.lastGps = { ...tgLoc, ts: Date.now() };
       return tgLoc;
     }
 
-    // 2) Brauzer / eski Telegram versiyalari uchun standart geolocation API
     return new Promise((resolve) => {
       if (!navigator.geolocation) {
         resolve({ lat: null, lng: null, error: 'Qurilmada GPS qo\'llab-quvvatlanmaydi.' });
@@ -570,7 +564,7 @@
   }
 
   // ==========================================================================
-  // 2. TELEGRAM MINI APP & MAVZU (LIGHT / DARK) INTEGRATSIYASI
+  // 2. TELEGRAM MINI APP & MAVZU (LIGHT / DARK)
   // ==========================================================================
 
   function initTelegramWebApp() {
@@ -612,11 +606,7 @@
   function applyTheme(pref) {
     let effective = pref;
     if (pref === 'auto') {
-      if (state.tgWebApp && state.tgWebApp.colorScheme === 'dark') {
-        effective = 'dark';
-      } else {
-        effective = 'light';
-      }
+      effective = state.tgWebApp && state.tgWebApp.colorScheme === 'dark' ? 'dark' : 'light';
     }
     document.documentElement.setAttribute('data-theme', effective === 'dark' ? 'dark' : 'light');
     const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -625,12 +615,10 @@
     }
     const icon = $('themeIcon');
     if (icon) {
-      if (effective === 'dark') {
-        icon.innerHTML = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
-      } else {
-        icon.innerHTML =
-          '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>';
-      }
+      icon.innerHTML =
+        effective === 'dark'
+          ? '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
+          : '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>';
     }
   }
 
@@ -642,13 +630,15 @@
   }
 
   // ==========================================================================
-  // 3. SUPABASE BACKEND ADAPTER (CORS-XAVFSIZ: 0 TA MAXSUS HEADER!)
+  // 3. SUPABASE BACKEND ADAPTER + REALTIME CLIENT
   // ==========================================================================
 
   function createSupabaseAdapter(supabaseUrl, supabaseAnonKey) {
     const client = window.supabase.createClient(supabaseUrl, supabaseAnonKey, {
       auth: { persistSession: false, autoRefreshToken: false },
+      realtime: { params: { eventsPerSecond: 5 } },
     });
+    state.supabaseClient = client;
 
     async function callRpc(fnName, args = {}) {
       const { data, error } = await client.rpc(fnName, args);
@@ -663,6 +653,7 @@
 
     return {
       kind: 'supabase',
+      client,
       authStatus: () => callRpc('rpc_auth_status'),
       bootstrapAdmin: (p) =>
         callRpc('rpc_bootstrap_admin', {
@@ -732,6 +723,13 @@
           p_lng: p.lng,
           p_note: p.note || '',
         }),
+      employeeLogExit: (token, p) =>
+        callRpc('rpc_employee_log_exit', {
+          p_session_token: token,
+          p_action: p.action,
+          p_reason: p.reason || '',
+          p_exit_id: p.exitId || null,
+        }),
       saveSettings: (token, patch) =>
         callRpc('rpc_admin_save_settings', {
           p_session_token: token,
@@ -776,26 +774,68 @@
           p_decision: decision,
           p_reason: reason,
         }),
-      deleteLog: (token, logId) =>
+      deleteLog: (token, logId, reason = '') =>
         callRpc('rpc_admin_delete_log', {
           p_session_token: token,
           p_log_id: logId,
+          p_reason: reason,
+        }),
+      saveShiftExit: (token, exitPayload) =>
+        callRpc('rpc_admin_save_shift_exit', {
+          p_session_token: token,
+          p_exit: exitPayload,
+        }),
+      deleteShiftExit: (token, exitId, reason = '') =>
+        callRpc('rpc_admin_delete_shift_exit', {
+          p_session_token: token,
+          p_exit_id: exitId,
+          p_reason: reason,
+        }),
+      saveTaskReward: (token, rewardPayload) =>
+        callRpc('rpc_admin_save_task_reward', {
+          p_session_token: token,
+          p_reward: rewardPayload,
+        }),
+      deleteTaskReward: (token, rewardId, reason = '') =>
+        callRpc('rpc_admin_delete_task_reward', {
+          p_session_token: token,
+          p_reward_id: rewardId,
+          p_reason: reason,
+        }),
+      saveAdjustment: (token, adjPayload) =>
+        callRpc('rpc_admin_save_adjustment', {
+          p_session_token: token,
+          p_adj: adjPayload,
+        }),
+      deleteAdjustment: (token, adjId, reason = '') =>
+        callRpc('rpc_admin_delete_adjustment', {
+          p_session_token: token,
+          p_adj_id: adjId,
+          p_reason: reason,
+        }),
+      setPeriodStatus: (token, periodKey, status, note = '', snapshot = null) =>
+        callRpc('rpc_admin_set_period_status', {
+          p_session_token: token,
+          p_period_key: periodKey,
+          p_status: status,
+          p_note: note,
+          p_snapshot: snapshot,
         }),
     };
   }
 
   // ==========================================================================
-  // 4. DEMO REJIM ADAPTERI (Oflayn sinov uchun to'liq funksional emulyatsiya)
+  // 4. OFLAYN DEMO REJIM ADAPTERI (V4 Payroll + Exits + Rewards + Lock + Audit)
   // ==========================================================================
 
   function makeDemoSelfieSvgUrl(name, label) {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480">
       <rect width="480" height="480" fill="#E2E8F0"/>
-      <circle cx="240" cy="185" r="76" fill="#94A3B8"/>
+      <circle cx="240" cy="186" r="76" fill="#94A3B8"/>
       <path d="M108 420c14-78 68-122 132-122s118 44 132 122" fill="#94A3B8"/>
-      <rect x="24" y="392" width="432" height="64" rx="14" fill="#0F172A" fill-opacity="0.78"/>
+      <rect x="24" y="392" width="432" height="64" rx="14" fill="#0F172A" fill-opacity="0.82"/>
       <text x="240" y="421" text-anchor="middle" fill="#FFFFFF" font-family="sans-serif" font-size="19" font-weight="bold">${escapeHtml(name)} — ${escapeHtml(label)}</text>
-      <text x="240" y="444" text-anchor="middle" fill="#CBD5E1" font-family="sans-serif" font-size="13">Demo selfi namunasi</text>
+      <text x="240" y="444" text-anchor="middle" fill="#CBD5E1" font-family="sans-serif" font-size="13">Jonli kamera namunasi</text>
     </svg>`;
     return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
   }
@@ -819,8 +859,17 @@
       telegram_photo_url: '',
       full_name: item.full_name,
       role: item.role,
-      pin_plain: idx === 0 || idx === 1 ? '1234' : '',
-      has_pin: idx === 0 || idx === 1,
+      position_title: item.position_title,
+      phone: idx === 1 ? '+998 90 123 45 67' : '',
+      hire_date: '2026-03-01',
+      hourly_rate_uzs: item.rate,
+      standard_daily_hours: 9,
+      overtime_multiplier: idx === 1 ? 1.5 : 1.0,
+      payment_notes: idx === 1 ? '8600 1234 5678 9012 — Uzcard' : '',
+      emergency_contact: idx === 1 ? 'Akasi: +998 90 999 88 77' : '',
+      employment_status: 'active',
+      hr_notes: '',
+      has_pin: idx < 2,
       is_active: true,
       is_approved: true,
       invite_code: null,
@@ -829,98 +878,86 @@
       last_login_at: idx < 2 ? new Date().toISOString() : null,
     }));
 
-    // Bitta tasdiqlash kutilayotgan namuna so'rov
-    users.push({
-      id: 'demo-u-pending-1',
-      telegram_id: 778899112,
-      telegram_username: 'ahrortg',
-      telegram_photo_url: '',
-      full_name: 'Ahrorbek (Telegram)',
-      role: 'employee',
-      pin_plain: '1234',
-      has_pin: true,
-      is_active: true,
-      is_approved: false,
-      invite_code: null,
-      invite_expires_at: null,
-      created_at: new Date().toISOString(),
-      last_login_at: null,
-    });
-
     const logs = [
       {
         id: 'demo-log-1',
-        user_id: 'demo-u-2', // Azizbek
+        user_id: 'demo-u-2',
         work_date: now.date,
         status: 'Ishda',
         check_in_at: new Date().toISOString(),
-        arrival_time: '08:41',
-        arrival_status: 'Vaqtida',
+        arrival_time: '08:50',
+        arrival_status: 'Erta keldi',
         late_minutes: 0,
-        check_in_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '08:41 Keldi'),
-        lat: 41.31125,
-        lng: 69.24071,
-        distance_meters: 23,
-        check_in_note: '',
-        check_out_at: null,
-        departure_time: '',
-        departure_status: '',
+        early_arrival_minutes: 10,
+        check_in_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '08:50 Keldi'),
+        lat: 41.31112,
+        lng: 69.2406,
+        distance_meters: 14,
+        check_out_at: new Date().toISOString(),
+        departure_time: '19:20',
+        departure_status: 'Kech ketdi',
         early_minutes: 0,
-        check_out_selfie_url: '',
-        check_out_lat: null,
-        check_out_lng: null,
-        check_out_distance_meters: null,
-        check_out_note: '',
-        verification_status: 'pending',
-        verified_by: null,
-        verified_at: null,
-        rejection_reason: '',
+        late_departure_minutes: 80,
+        check_out_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '19:20 Ketdi'),
+        scheduled_start: '09:00',
+        scheduled_end: '18:00',
+        hourly_rate_snapshot: 28000,
+        standard_hours_snapshot: 9,
+        overtime_multiplier_snapshot: 1.5,
+        overtime_approved: true,
+        verification_status: 'approved',
         note: '',
-        penalty_status: "Yo'q",
-        penalty_reason: '',
-        punishment_status: 'Talab etilmaydi',
         extra_note: '',
-        scheduled_start: '08:45',
-        scheduled_end: '18:30',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    const shiftExits = [
+      {
+        id: 'demo-exit-1',
+        attendance_id: 'demo-log-1',
+        user_id: 'demo-u-2',
+        work_date: now.date,
+        exit_time: '13:00',
+        return_time: '14:00',
+        duration_minutes: 60,
+        reason: 'Shaxsiy ish (bank)',
+        is_paid: false,
+        status: 'approved',
       },
       {
-        id: 'demo-log-2',
-        user_id: 'demo-u-5', // Oybek
+        id: 'demo-exit-2',
+        attendance_id: 'demo-log-1',
+        user_id: 'demo-u-2',
         work_date: now.date,
-        status: 'Ishda',
-        check_in_at: new Date().toISOString(),
-        arrival_time: '09:05',
-        arrival_status: 'Kech qoldi',
-        late_minutes: 20,
-        check_in_selfie_url: makeDemoSelfieSvgUrl('Oybek', '09:05 Kech'),
-        lat: 41.31420,
-        lng: 69.24120,
-        distance_meters: 351,
-        check_in_note: 'Tirbandlik sababli',
-        check_out_at: null,
-        departure_time: '',
-        departure_status: '',
-        early_minutes: 0,
-        check_out_selfie_url: '',
-        check_out_lat: null,
-        check_out_lng: null,
-        check_out_distance_meters: null,
-        check_out_note: '',
-        verification_status: 'pending',
-        verified_by: null,
-        verified_at: null,
-        rejection_reason: '',
-        note: 'Tirbandlik sababli',
-        penalty_status: 'Jarimaga tushdi',
-        penalty_reason: '25 000 so\'m',
-        punishment_status: "O'tamagan",
-        extra_note: '',
-        scheduled_start: '08:45',
-        scheduled_end: '18:30',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        exit_time: '16:00',
+        return_time: '16:20',
+        duration_minutes: 20,
+        reason: 'Do\'kon topshirig\'i',
+        is_paid: true,
+        status: 'approved',
+      },
+    ];
+
+    const taskRewards = [
+      {
+        id: 'demo-rew-1',
+        user_id: 'demo-u-2',
+        work_date: now.date,
+        task_title: 'Ombor inventarizatsiyasi',
+        amount_uzs: 60000,
+        note: 'To\'liq sanab topshirdi',
+      },
+    ];
+
+    const payrollAdjustments = [
+      {
+        id: 'demo-adj-1',
+        user_id: 'demo-u-2',
+        work_date: now.date,
+        kind: 'bonus',
+        title: 'Savdo rejasi bonusi',
+        amount_uzs: 100000,
+        note: '',
       },
     ];
 
@@ -929,351 +966,368 @@
       botTokenConfigured: true,
       users,
       logs,
+      shiftExits,
+      taskRewards,
+      payrollAdjustments,
+      payPeriods: [],
+      auditLogs: [],
     };
-    saveDemoDb(db);
+    localStorage.setItem(STORAGE_KEYS.DEMO_DB, JSON.stringify(db));
     return db;
   }
 
   function saveDemoDb(db) {
-    try {
-      localStorage.setItem(STORAGE_KEYS.DEMO_DB, JSON.stringify(db));
-    } catch (_) {}
+    localStorage.setItem(STORAGE_KEYS.DEMO_DB, JSON.stringify(db));
   }
 
   function createDemoAdapter() {
-    function getServerNowObj(db) {
-      const p = formatTzParts(new Date(), db.settings.timezone);
-      return {
-        server_ts: new Date().toISOString(),
-        local_date: p.date,
-        local_time: p.time,
-        timezone: db.settings.timezone,
-        work_start: db.settings.work_start,
-        work_end: db.settings.work_end,
-        geofence_radius_m: db.settings.geofence_radius_m,
-      };
-    }
+    const assertDemoUnlocked = (db, dateStr) => {
+      const key = String(dateStr || '').slice(0, 7);
+      const p = (db.payPeriods || []).find((x) => x.period_key === key);
+      if (p && (p.status === 'LOCKED' || p.status === 'PAID')) {
+        throw new Error(`Ushbu hisob-kitob davri (${key}) ${p.status} holatida qulflangan.`);
+      }
+    };
 
-    function currentMe(db) {
-      const id = state.demoRole === 'employee' ? 'demo-u-2' : 'demo-u-1';
-      return db.users.find((u) => u.id === id) || db.users[0];
-    }
+    const addDemoAudit = (db, action, table, recordId, targetUserId, reason) => {
+      db.auditLogs = db.auditLogs || [];
+      db.auditLogs.unshift({
+        id: genUuid(),
+        actor_name: 'Otabek (Demo Admin)',
+        target_user_id: targetUserId || null,
+        target_table: table,
+        record_id: String(recordId),
+        action,
+        reason: reason || '',
+        created_at: new Date().toISOString(),
+      });
+    };
 
     return {
       kind: 'demo',
+      client: null,
       getWorkspaceData: async () => {
         const db = loadOrInitDemoDb();
-        const me = currentMe(db);
+        const now = formatTzParts(new Date(), db.settings.timezone);
+        const isEmp = state.demoRole === 'employee';
+        const meRaw = isEmp ? db.users[1] : db.users[0];
+        const me = isEmp ? { ...meRaw, payment_notes: P.maskPaymentNotes(meRaw.payment_notes) } : meRaw;
         return {
           ok: true,
-          server_now: getServerNowObj(db),
+          server_now: {
+            server_ts: new Date().toISOString(),
+            local_date: now.date,
+            local_time: now.time,
+            timezone: db.settings.timezone,
+          },
           bot_token_configured: db.botTokenConfigured,
           settings: db.settings,
           me,
-          users: me.role === 'admin' ? db.users : [me],
-          logs: me.role === 'admin' ? db.logs : db.logs.filter((l) => l.user_id === me.id),
+          users: isEmp ? [me] : db.users,
+          logs: isEmp ? db.logs.filter((l) => l.user_id === me.id) : db.logs,
+          shift_exits: isEmp ? db.shiftExits.filter((e) => e.user_id === me.id) : db.shiftExits,
+          task_rewards: isEmp ? db.taskRewards.filter((r) => r.user_id === me.id) : db.taskRewards,
+          payroll_adjustments: isEmp ? db.payrollAdjustments.filter((a) => a.user_id === me.id) : db.payrollAdjustments,
+          pay_periods: db.payPeriods || [],
+          audit_logs: db.auditLogs || [],
         };
       },
-      uploadSelfie: async (_blob, _workDate, dataUrlFallback) => dataUrlFallback,
-      submitCheck: async (_token, p) => {
+      uploadSelfie: async (_blob, _date, dataUrl) => dataUrl,
+      submitCheck: async (_t, p) => {
         const db = loadOrInitDemoDb();
-        const me = currentMe(db);
-        const now = getServerNowObj(db);
-        const dist =
-          p.lat !== null && p.lng !== null
-            ? calculateDistanceMeters(p.lat, p.lng, db.settings.office_lat, db.settings.office_lng)
-            : null;
-        if (db.settings.require_gps && (p.lat === null || p.lng === null)) {
-          throw new Error('GPS joylashuv majburiy.');
-        }
-
-        let existing = db.logs.find((l) => l.user_id === me.id && l.work_date === now.local_date);
+        const now = formatTzParts(new Date(), db.settings.timezone);
+        assertDemoUnlocked(db, now.date);
+        const me = state.demoRole === 'employee' ? db.users[1] : db.users[0];
+        let row = db.logs.find((l) => l.user_id === me.id && l.work_date === now.date);
         if (p.action === 'check_in') {
-          if (existing && existing.check_in_at) {
-            throw new Error(`Bugun kelish allaqachon qayd etilgan (${existing.arrival_time}).`);
-          }
-          const m = computeAttendanceMetrics('Ishda', now.local_time, '', db.settings.work_start, db.settings.work_end);
-          const row = {
-            id: existing ? existing.id : genUuid(),
+          const t = computeTimingMetrics('Ishda', now.time, '', db.settings.work_start, db.settings.work_end);
+          row = {
+            id: row ? row.id : genUuid(),
             user_id: me.id,
-            work_date: now.local_date,
+            work_date: now.date,
             status: 'Ishda',
             check_in_at: new Date().toISOString(),
-            arrival_time: m.arrival_time,
-            arrival_status: m.arrival_status,
-            late_minutes: m.late_minutes,
-            early_arrival_minutes: m.early_arrival_minutes,
+            arrival_time: now.time,
+            arrival_status: t.arrival_status,
+            late_minutes: t.late_minutes,
+            early_arrival_minutes: t.early_arrival_minutes,
             check_in_selfie_url: p.selfieUrl,
             lat: p.lat,
             lng: p.lng,
-            distance_meters: dist,
-            check_in_note: p.note || '',
-            check_out_at: null,
+            distance_meters: p.lat ? calculateDistanceMeters(p.lat, p.lng, db.settings.office_lat, db.settings.office_lng) : null,
             departure_time: '',
-            departure_status: '',
-            early_minutes: 0,
-            late_departure_minutes: 0,
-            check_out_selfie_url: '',
-            check_out_lat: null,
-            check_out_lng: null,
-            check_out_distance_meters: null,
-            check_out_note: '',
-            verification_status: 'pending',
-            verified_by: null,
-            verified_at: null,
-            rejection_reason: '',
-            note: p.note || '',
-            penalty_status: existing ? existing.penalty_status : "Yo'q",
-            penalty_reason: existing ? existing.penalty_reason : '',
-            punishment_status: existing ? existing.punishment_status : 'Talab etilmaydi',
-            extra_note: existing ? existing.extra_note : '',
             scheduled_start: db.settings.work_start,
             scheduled_end: db.settings.work_end,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
+            hourly_rate_snapshot: me.hourly_rate_uzs || 25000,
+            standard_hours_snapshot: me.standard_daily_hours || 9,
+            overtime_multiplier_snapshot: me.overtime_multiplier || 1,
+            overtime_approved: true,
+            is_open_shift: true,
+            verification_status: 'pending',
+            note: p.note || '',
           };
-          if (existing) Object.assign(existing, row);
-          else db.logs.unshift(row);
-          saveDemoDb(db);
-          return { ok: true, log: row, server_now: now };
+          db.logs = [row, ...db.logs.filter((l) => l.id !== row.id)];
         } else {
-          if (!existing || !existing.arrival_time) {
-            throw new Error('Avval "Keldim (Selfi)" tugmasi orqali kelishni qayd eting.');
-          }
-          if (existing.check_out_at) {
-            throw new Error(`Bugun ketish allaqachon qayd etilgan (${existing.departure_time}).`);
-          }
-          const m = computeAttendanceMetrics(
-            'Ishda',
-            existing.arrival_time,
-            now.local_time,
-            existing.scheduled_start || db.settings.work_start,
-            existing.scheduled_end || db.settings.work_end
-          );
-          existing.check_out_at = new Date().toISOString();
-          existing.departure_time = m.departure_time;
-          existing.departure_status = m.departure_status;
-          existing.early_minutes = m.early_minutes;
-          existing.late_departure_minutes = m.late_departure_minutes;
-          existing.check_out_selfie_url = p.selfieUrl;
-          existing.check_out_lat = p.lat;
-          existing.check_out_lng = p.lng;
-          existing.check_out_distance_meters = dist;
-          existing.check_out_note = p.note || '';
-          existing.verification_status = 'pending';
-          if (p.note) {
-            existing.note = existing.note ? `${existing.note} | Ketish: ${p.note}` : `Ketish: ${p.note}`;
-          }
-          existing.updated_at = new Date().toISOString();
-          saveDemoDb(db);
-          return { ok: true, log: existing, server_now: now };
+          if (!row || !row.arrival_time) throw new Error('Avval kelishni belgilang.');
+          const t = computeTimingMetrics('Ishda', row.arrival_time, now.time, row.scheduled_start, row.scheduled_end);
+          row.check_out_at = new Date().toISOString();
+          row.departure_time = now.time;
+          row.departure_status = t.departure_status;
+          row.early_minutes = t.early_minutes;
+          row.late_departure_minutes = t.late_departure_minutes;
+          row.check_out_selfie_url = p.selfieUrl;
+          row.is_open_shift = false;
         }
-      },
-      saveSettings: async (_token, patch) => {
-        const db = loadOrInitDemoDb();
-        if ('telegram_bot_token' in patch) {
-          db.botTokenConfigured = Boolean(String(patch.telegram_bot_token || '').trim());
-        }
-        const copy = { ...patch };
-        delete copy.telegram_bot_token;
-        Object.assign(db.settings, copy);
         saveDemoDb(db);
-        return {
-          ok: true,
-          settings: db.settings,
-          bot_token_configured: db.botTokenConfigured,
-          server_now: getServerNowObj(db),
-        };
+        return { ok: true, log: row };
       },
-      saveUser: async (_token, payload) => {
+      employeeLogExit: async (_t, p) => {
         const db = loadOrInitDemoDb();
-        const tgId = payload.telegram_id ? Number(payload.telegram_id) : null;
-        if (tgId && db.users.some((u) => u.telegram_id === tgId && u.id !== payload.id)) {
-          throw new Error(`Telegram ID (${tgId}) boshqa foydalanuvchiga biriktirilgan.`);
-        }
-        let target;
-        if (payload.id) {
-          target = db.users.find((u) => u.id === payload.id);
-          if (!target) throw new Error('Xodim topilmadi.');
-          target.full_name = payload.full_name;
-          target.telegram_id = tgId;
-          target.telegram_username = (payload.telegram_username || '').replace(/^@/, '');
-          target.role = payload.role || 'employee';
-          target.is_active = payload.is_active !== false;
-          target.is_approved = payload.is_approved !== false;
-          if (payload.new_pin) {
-            target.pin_plain = payload.new_pin;
-            target.has_pin = true;
-          }
-        } else {
-          target = {
+        const now = formatTzParts(new Date(), db.settings.timezone);
+        assertDemoUnlocked(db, now.date);
+        const me = state.demoRole === 'employee' ? db.users[1] : db.users[0];
+        const log = db.logs.find((l) => l.user_id === me.id && l.work_date === now.date);
+        if (!log) throw new Error('Faol smena topilmadi.');
+        if (p.action === 'start_exit') {
+          const ex = {
             id: genUuid(),
-            full_name: payload.full_name,
-            telegram_id: tgId,
-            telegram_username: (payload.telegram_username || '').replace(/^@/, ''),
-            telegram_photo_url: '',
-            role: payload.role || 'employee',
-            pin_plain: payload.new_pin || '',
-            has_pin: Boolean(payload.new_pin),
-            is_active: payload.is_active !== false,
+            attendance_id: log.id,
+            user_id: me.id,
+            work_date: now.date,
+            exit_time: now.time,
+            return_time: '',
+            duration_minutes: 0,
+            reason: p.reason,
+            is_paid: false,
+            status: 'pending',
+          };
+          db.shiftExits.push(ex);
+          saveDemoDb(db);
+          return { ok: true, exit: ex };
+        } else {
+          const ex = db.shiftExits.find((e) => e.attendance_id === log.id && !e.return_time);
+          if (!ex) throw new Error('Faol chiqish topilmadi.');
+          ex.return_time = now.time;
+          ex.duration_minutes = Math.max(1, (P.parseMinutes(now.time) || 0) - (P.parseMinutes(ex.exit_time) || 0));
+          saveDemoDb(db);
+          return { ok: true, exit: ex };
+        }
+      },
+      saveSettings: async (_t, patch) => {
+        const db = loadOrInitDemoDb();
+        Object.assign(db.settings, patch);
+        addDemoAudit(db, 'UPDATE', 'settings', '1', null, 'Sozlamalar yangilandi');
+        saveDemoDb(db);
+        return { ok: true, settings: db.settings, bot_token_configured: db.botTokenConfigured };
+      },
+      saveUser: async (_t, p) => {
+        const db = loadOrInitDemoDb();
+        let u = p.id ? db.users.find((x) => x.id === p.id) : null;
+        const isActive = p.employment_status !== 'inactive';
+        if (u) {
+          Object.assign(u, {
+            full_name: p.full_name,
+            role: p.role,
+            position_title: p.position_title || 'Xodim',
+            phone: p.phone || '',
+            hire_date: p.hire_date || null,
+            hourly_rate_uzs: Number(p.hourly_rate_uzs || 25000),
+            standard_daily_hours: Number(p.standard_daily_hours || 9),
+            overtime_multiplier: Number(p.overtime_multiplier || 1),
+            payment_notes: p.payment_notes || '',
+            emergency_contact: p.emergency_contact || '',
+            employment_status: p.employment_status || 'active',
+            hr_notes: p.hr_notes || '',
+            telegram_id: p.telegram_id ? Number(p.telegram_id) : null,
+            telegram_username: p.telegram_username || '',
+            is_active: isActive,
+          });
+          addDemoAudit(db, 'UPDATE', 'users', u.id, u.id, p.audit_reason || 'HR profil yangilandi');
+        } else {
+          u = {
+            id: genUuid(),
+            ...p,
+            telegram_id: p.telegram_id ? Number(p.telegram_id) : null,
+            hourly_rate_uzs: Number(p.hourly_rate_uzs || 25000),
+            standard_daily_hours: Number(p.standard_daily_hours || 9),
+            overtime_multiplier: Number(p.overtime_multiplier || 1),
+            is_active: isActive,
             is_approved: true,
-            invite_code: null,
-            invite_expires_at: null,
-            created_at: new Date().toISOString(),
-            last_login_at: null,
           };
-          db.users.push(target);
+          db.users.push(u);
+          addDemoAudit(db, 'CREATE', 'users', u.id, u.id, p.audit_reason || 'Yangi xodim');
         }
         saveDemoDb(db);
-        return { ok: true, user: target };
+        return { ok: true, user: u };
       },
-      deleteUser: async (_token, userId) => {
+      deleteUser: async (_t, id) => {
         const db = loadOrInitDemoDb();
-        db.users = db.users.filter((u) => u.id !== userId);
-        db.logs = db.logs.filter((l) => l.user_id !== userId);
+        const u = db.users.find((x) => x.id === id);
+        if (u) {
+          u.is_active = false;
+          u.employment_status = 'inactive';
+          addDemoAudit(db, 'ARCHIVE', 'users', id, id, 'Xodim arxivlandi');
+        }
         saveDemoDb(db);
-        return { ok: true };
+        return { ok: true, archived: true };
       },
-      generateInviteCode: async (_token, userId) => {
+      generateInviteCode: async (_t, id) => {
         const db = loadOrInitDemoDb();
-        const u = db.users.find((x) => x.id === userId);
-        if (!u) throw new Error('Xodim topilmadi.');
+        const u = db.users.find((x) => x.id === id);
         const code = String(Math.floor(100000 + Math.random() * 900000));
-        u.invite_code = code;
-        u.invite_expires_at = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+        if (u) u.invite_code = code;
         saveDemoDb(db);
-        return { ok: true, invite_code: code, invite_expires_at: u.invite_expires_at, user: u };
+        return { ok: true, invite_code: code, user: u };
       },
-      resolvePending: async (_token, pendingId, action, targetEmployeeId) => {
+      resolvePending: async () => ({ ok: true }),
+      upsertLog: async (_t, p) => {
         const db = loadOrInitDemoDb();
-        const pending = db.users.find((u) => u.id === pendingId);
-        if (!pending) throw new Error('So\'rov topilmadi.');
-        if (action === 'reject') {
-          db.users = db.users.filter((u) => u.id !== pendingId);
-        } else if (action === 'approve_new') {
-          pending.is_approved = true;
-          pending.is_active = true;
-        } else if (action === 'merge') {
-          const target = db.users.find((u) => u.id === targetEmployeeId);
-          if (!target) throw new Error('Tanlangan xodim topilmadi.');
-          target.telegram_id = pending.telegram_id;
-          target.telegram_username = pending.telegram_username || target.telegram_username;
-          target.has_pin = target.has_pin || pending.has_pin;
-          target.is_approved = true;
-          target.is_active = true;
-          db.users = db.users.filter((u) => u.id !== pendingId);
-        }
-        saveDemoDb(db);
-        return { ok: true };
-      },
-      upsertLog: async (_token, logPayload) => {
-        const db = loadOrInitDemoDb();
-        const schedStart = logPayload.scheduled_start || db.settings.work_start;
-        const schedEnd = logPayload.scheduled_end || db.settings.work_end;
-        const m = computeAttendanceMetrics(
-          logPayload.status || 'Ishda',
-          logPayload.arrival_time || '',
-          logPayload.departure_time || '',
-          schedStart,
-          schedEnd
-        );
-        let row = db.logs.find(
-          (l) => l.user_id === logPayload.user_id && l.work_date === logPayload.work_date
-        );
+        assertDemoUnlocked(db, p.work_date);
+        const emp = db.users.find((u) => u.id === p.user_id);
+        let row = db.logs.find((l) => l.user_id === p.user_id && l.work_date === p.work_date);
+        const tm = computeTimingMetrics(p.status, p.arrival_time, p.departure_time, db.settings.work_start, db.settings.work_end);
         const patch = {
-          user_id: logPayload.user_id,
-          work_date: logPayload.work_date,
-          status: logPayload.status || 'Ishda',
-          arrival_time: m.arrival_time,
-          arrival_status: m.arrival_status,
-          late_minutes: m.late_minutes,
-          early_arrival_minutes: m.early_arrival_minutes,
-          departure_time: m.departure_time,
-          departure_status: m.departure_status,
-          early_minutes: m.early_minutes,
-          late_departure_minutes: m.late_departure_minutes,
-          verification_status: logPayload.verification_status || (row ? row.verification_status : 'admin_entry'),
-          rejection_reason: logPayload.rejection_reason || '',
-          note: logPayload.note || '',
-          penalty_status: logPayload.penalty_status || "Yo'q",
-          penalty_reason: logPayload.penalty_reason || '',
-          punishment_status: logPayload.punishment_status || 'Talab etilmaydi',
-          extra_note: logPayload.extra_note || '',
-          scheduled_start: schedStart,
-          scheduled_end: schedEnd,
-          updated_at: new Date().toISOString(),
+          user_id: p.user_id,
+          work_date: p.work_date,
+          status: p.status,
+          arrival_time: tm.arrival_time,
+          arrival_status: tm.arrival_status,
+          late_minutes: tm.late_minutes,
+          early_arrival_minutes: tm.early_arrival_minutes,
+          departure_time: tm.departure_time,
+          departure_status: tm.departure_status,
+          early_minutes: tm.early_minutes,
+          late_departure_minutes: tm.late_departure_minutes,
+          hourly_rate_snapshot: Number(p.hourly_rate_snapshot ?? (row ? row.hourly_rate_snapshot : emp ? emp.hourly_rate_uzs : 25000)),
+          standard_hours_snapshot: Number(p.standard_hours_snapshot ?? (row ? row.standard_hours_snapshot : emp ? emp.standard_daily_hours : 9)),
+          overtime_multiplier_snapshot: Number(p.overtime_multiplier_snapshot ?? (row ? row.overtime_multiplier_snapshot : emp ? emp.overtime_multiplier : 1)),
+          overtime_approved: p.overtime_approved !== undefined ? Boolean(p.overtime_approved) : true,
+          verification_status: row ? row.verification_status : 'admin_entry',
+          note: p.note || '',
         };
-        if (row) {
-          Object.assign(row, patch);
-        } else {
-          row = {
-            id: genUuid(),
-            check_in_at: null,
-            check_in_selfie_url: '',
-            lat: null,
-            lng: null,
-            distance_meters: null,
-            check_in_note: '',
-            check_out_at: null,
-            check_out_selfie_url: '',
-            check_out_lat: null,
-            check_out_lng: null,
-            check_out_distance_meters: null,
-            check_out_note: '',
-            verified_by: null,
-            verified_at: null,
-            created_at: new Date().toISOString(),
-            ...patch,
-          };
+        if (row) Object.assign(row, patch);
+        else {
+          row = { id: genUuid(), ...patch };
           db.logs.unshift(row);
         }
+        addDemoAudit(db, 'UPDATE', 'attendance_logs', row.id, p.user_id, p.audit_reason || 'Smena saqlandi');
         saveDemoDb(db);
         return { ok: true, log: row };
       },
-      batchUpsertLogs: async (_token, entries) => {
-        for (const item of entries) {
-          await state.adapter.upsertLog(_token, item);
-        }
+      batchUpsertLogs: async (_t, entries) => {
+        const ad = createDemoAdapter();
+        for (const item of entries) await ad.upsertLog(_t, item);
         return { ok: true, saved_count: entries.length };
       },
-      verifySelfie: async (_token, logId, decision, reason = '') => {
+      verifySelfie: async (_t, logId, decision, reason) => {
         const db = loadOrInitDemoDb();
         const row = db.logs.find((l) => l.id === logId);
-        if (!row) throw new Error('Yozuv topilmadi.');
-        row.verification_status = decision;
-        row.rejection_reason = decision === 'rejected' ? reason : '';
-        row.verified_at = new Date().toISOString();
+        if (row) {
+          row.verification_status = decision;
+          row.rejection_reason = decision === 'rejected' ? reason : '';
+        }
         saveDemoDb(db);
         return { ok: true, log: row };
       },
-      deleteLog: async (_token, logId) => {
+      deleteLog: async (_t, logId, reason) => {
         const db = loadOrInitDemoDb();
+        const row = db.logs.find((l) => l.id === logId);
+        if (row) assertDemoUnlocked(db, row.work_date);
         db.logs = db.logs.filter((l) => l.id !== logId);
+        addDemoAudit(db, 'DELETE', 'attendance_logs', logId, row ? row.user_id : null, reason);
         saveDemoDb(db);
         return { ok: true };
       },
-      setOwnPin: async (_token, newPin) => {
+      saveShiftExit: async (_t, p) => {
         const db = loadOrInitDemoDb();
-        const me = currentMe(db);
-        me.pin_plain = newPin;
-        me.has_pin = true;
+        assertDemoUnlocked(db, p.work_date);
+        let log = db.logs.find((l) => l.user_id === p.user_id && l.work_date === p.work_date);
+        if (!log) {
+          log = { id: genUuid(), user_id: p.user_id, work_date: p.work_date, status: 'Ishda', arrival_time: '', departure_time: '' };
+          db.logs.push(log);
+        }
+        const s = P.parseMinutes(p.exit_time) || 0;
+        const e = P.parseMinutes(p.return_time);
+        const dur = e !== null ? (e >= s ? e - s : e + 1440 - s) : 0;
+        let row = p.id ? db.shiftExits.find((x) => x.id === p.id) : null;
+        if (row) {
+          Object.assign(row, { ...p, attendance_id: log.id, duration_minutes: dur });
+        } else {
+          row = { id: genUuid(), ...p, attendance_id: log.id, duration_minutes: dur };
+          db.shiftExits.push(row);
+        }
+        addDemoAudit(db, 'UPDATE', 'shift_exits', row.id, p.user_id, p.reason);
         saveDemoDb(db);
-        return { ok: true, user: me };
+        return { ok: true, exit: row };
       },
+      deleteShiftExit: async (_t, id) => {
+        const db = loadOrInitDemoDb();
+        db.shiftExits = db.shiftExits.filter((x) => x.id !== id);
+        saveDemoDb(db);
+        return { ok: true };
+      },
+      saveTaskReward: async (_t, p) => {
+        const db = loadOrInitDemoDb();
+        assertDemoUnlocked(db, p.work_date);
+        let row = p.id ? db.taskRewards.find((x) => x.id === p.id) : null;
+        if (row) Object.assign(row, { ...p, amount_uzs: Number(p.amount_uzs) });
+        else {
+          row = { id: genUuid(), ...p, amount_uzs: Number(p.amount_uzs) };
+          db.taskRewards.unshift(row);
+        }
+        addDemoAudit(db, 'CREATE', 'task_rewards', row.id, p.user_id, p.task_title);
+        saveDemoDb(db);
+        return { ok: true, reward: row };
+      },
+      deleteTaskReward: async (_t, id) => {
+        const db = loadOrInitDemoDb();
+        db.taskRewards = db.taskRewards.filter((x) => x.id !== id);
+        saveDemoDb(db);
+        return { ok: true };
+      },
+      saveAdjustment: async (_t, p) => {
+        const db = loadOrInitDemoDb();
+        assertDemoUnlocked(db, p.work_date);
+        let row = p.id ? db.payrollAdjustments.find((x) => x.id === p.id) : null;
+        if (row) Object.assign(row, { ...p, amount_uzs: Number(p.amount_uzs) });
+        else {
+          row = { id: genUuid(), ...p, amount_uzs: Number(p.amount_uzs) };
+          db.payrollAdjustments.unshift(row);
+        }
+        addDemoAudit(db, 'CREATE', 'payroll_adjustments', row.id, p.user_id, p.title);
+        saveDemoDb(db);
+        return { ok: true, adjustment: row };
+      },
+      deleteAdjustment: async (_t, id) => {
+        const db = loadOrInitDemoDb();
+        db.payrollAdjustments = db.payrollAdjustments.filter((x) => x.id !== id);
+        saveDemoDb(db);
+        return { ok: true };
+      },
+      setPeriodStatus: async (_t, periodKey, status, note, snapshot) => {
+        const db = loadOrInitDemoDb();
+        db.payPeriods = db.payPeriods || [];
+        let p = db.payPeriods.find((x) => x.period_key === periodKey);
+        if (p) Object.assign(p, { status, note, snapshot_totals: snapshot });
+        else db.payPeriods.push({ period_key: periodKey, status, note, snapshot_totals: snapshot });
+        addDemoAudit(db, status, 'pay_periods', periodKey, null, note || `Davr holati: ${status}`);
+        saveDemoDb(db);
+        return { ok: true };
+      },
+      setOwnPin: async () => ({ ok: true }),
       logout: async () => ({ ok: true }),
     };
   }
 
   // ==========================================================================
-  // 5. KONFIGURATSIYA ANIQLASH VA AVTORIZATSIYA OQIMI
+  // 5. KONFIGURATSIYA ANIQLASH, AVTORIZATSIYA VA REALTIME BOSHQARUVI
   // ==========================================================================
 
   async function discoverSupabaseConfig() {
-    // 1) Vercel /api/config (Supabase Connect / Env Vars)
     if (location.protocol === 'http:' || location.protocol === 'https:') {
       try {
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 2200);
+        const timer = setTimeout(() => ctrl.abort(), 2400);
         const res = await fetch('./api/config', { cache: 'no-store', signal: ctrl.signal });
         clearTimeout(timer);
         if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
@@ -1290,7 +1344,6 @@
       } catch (_) {}
     }
 
-    // 2) config.js (window.APP_CONFIG)
     const fallback = window.APP_CONFIG || {};
     const cfgUrl = normalizeSupabaseUrl(fallback.SUPABASE_URL);
     const cfgKey = String(fallback.SUPABASE_ANON_KEY || '').trim();
@@ -1301,7 +1354,6 @@
       return true;
     }
 
-    // 3) Brauzerning o'zida kiritilgan Supabase ulanishi
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_SUPABASE) || 'null');
       if (saved && saved.url && saved.key && !/^sb_secret_/i.test(saved.key)) {
@@ -1318,7 +1370,68 @@
     return false;
   }
 
+  function updateRealtimePill(status) {
+    state.rtStatus = status;
+    const pill = $('realtimeStatusPill');
+    const txt = $('realtimeStatusText');
+    if (!pill || !txt) return;
+
+    if (!state.me || state.mode !== 'supabase') {
+      pill.hidden = true;
+      return;
+    }
+
+    pill.hidden = false;
+    pill.classList.remove('is-live', 'is-connecting');
+    if (status === 'live') {
+      pill.classList.add('is-live');
+      txt.textContent = 'Jonli';
+    } else if (status === 'connecting' || status === 'reconnecting') {
+      pill.classList.add('is-connecting');
+      txt.textContent = 'Ulanmoqda';
+    } else {
+      txt.textContent = 'Oflayn';
+    }
+  }
+
+  function startRealtimeSync() {
+    stopRealtimeSync();
+    if (state.mode !== 'supabase' || !state.supabaseClient || !state.me) {
+      updateRealtimePill('offline');
+      return;
+    }
+
+    state.realtime = RT.createRealtimeManager({
+      getClient: () => state.supabaseClient,
+      getScope: () => ({
+        userId: state.me ? state.me.id : null,
+        isAdmin: Boolean(state.me && state.me.role === 'admin'),
+        fromDate: state.loadedFromDate || null,
+        toDate: state.loadedToDate || null,
+        dailyDate: state.dailyDate || state.serverDate || null,
+        todayDate: state.serverDate || null,
+      }),
+      onSyncRequested: async () => {
+        await refreshWorkspaceData({ silent: true });
+      },
+      onStatusChange: (st) => {
+        updateRealtimePill(st);
+      },
+    });
+
+    state.realtime.start();
+  }
+
+  function stopRealtimeSync() {
+    if (state.realtime) {
+      state.realtime.stop();
+      state.realtime = null;
+    }
+    updateRealtimePill('offline');
+  }
+
   function showOnlyAuthCard(cardId) {
+    stopRealtimeSync();
     $('authSection').hidden = false;
     $('employeeWorkspace').hidden = true;
     $('adminWorkspace').hidden = true;
@@ -1345,8 +1458,7 @@
   }
 
   function switchAuthTab(tabName) {
-    const buttons = document.querySelectorAll('#authModeTabs .seg-btn');
-    buttons.forEach((btn) => {
+    document.querySelectorAll('#authModeTabs .seg-btn').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.authTab === tabName);
     });
     $('authPinForm').hidden = tabName !== 'pin';
@@ -1356,43 +1468,40 @@
   }
 
   function prefillTelegramFieldsInAuthForms(tgInfo) {
-    const tg = tgInfo || (state.tgUser
-      ? {
-          telegram_id: state.tgUser.id,
-          full_name: `${state.tgUser.first_name || ''} ${state.tgUser.last_name || ''}`.trim(),
-          username: state.tgUser.username || '',
-        }
-      : null);
+    const info =
+      tgInfo ||
+      (state.tgUser
+        ? {
+            telegram_id: state.tgUser.id,
+            first_name: state.tgUser.first_name,
+            last_name: state.tgUser.last_name,
+            username: state.tgUser.username,
+          }
+        : null);
 
-    if (!tg || !tg.telegram_id) {
+    if (!info || !info.telegram_id) {
       $('loginDetectedTgBanner').hidden = true;
-      $('retryTgWebAppAuthBtn').hidden = true;
       return;
     }
 
-    const handleTxt = tg.username ? ` (@${tg.username.replace(/^@/, '')})` : '';
-    const banner = $('loginDetectedTgBanner');
-    banner.innerHTML = `Telegram aniqlandi: <strong>${escapeHtml(tg.full_name || 'Foydalanuvchi')}</strong>${escapeHtml(handleTxt)} — ID: <strong class="tabular">${escapeHtml(tg.telegram_id)}</strong>`;
-    banner.hidden = false;
-    $('retryTgWebAppAuthBtn').hidden = !state.tgInitData;
+    const tgIdStr = String(info.telegram_id);
+    const fullName = `${info.first_name || ''} ${info.last_name || ''}`.trim() || info.full_name || '';
 
-    $('loginTgIdInput').value = String(tg.telegram_id);
-    $('claimTgIdInput').value = String(tg.telegram_id);
-    $('reqTgIdInput').value = String(tg.telegram_id);
+    $('loginTgIdInput').value = tgIdStr;
+    $('claimTgIdInput').value = tgIdStr;
+    $('reqTgIdInput').value = tgIdStr;
+    if (fullName && !$('reqFullNameInput').value) $('reqFullNameInput').value = fullName;
+    if (info.username && !$('reqUsernameInput').value) $('reqUsernameInput').value = `@${info.username}`;
 
     if (state.tgInitData) {
       $('claimTgIdInput').readOnly = true;
       $('reqTgIdInput').readOnly = true;
-    }
-    if (tg.full_name && !$('reqFullNameInput').value) {
-      $('reqFullNameInput').value = tg.full_name;
-    }
-    if (tg.username && !$('reqUsernameInput').value) {
-      $('reqUsernameInput').value = tg.username;
+      $('loginDetectedTgBanner').innerHTML = `Telegram ID aniqlandi: <strong class="tabular">${escapeHtml(tgIdStr)}</strong>`;
+      $('loginDetectedTgBanner').hidden = false;
     }
   }
 
-  function openBootstrapWizard(candidates, tgUserObj = null) {
+  function openBootstrapWizard(candidates, tgUserObj) {
     showOnlyAuthCard('authBootstrapCard');
     $('headerRoleBadge').textContent = 'Sozlash';
     $('headerRoleBadge').className = 'badge badge-amber badge-xs';
@@ -1414,23 +1523,22 @@
 
     $('bootstrapCustomNameGroup').hidden = sel.value !== '__new__';
 
-    const detected = tgUserObj || (state.tgUser
-      ? {
-          telegram_id: state.tgUser.id,
-          full_name: `${state.tgUser.first_name || ''} ${state.tgUser.last_name || ''}`.trim(),
-          username: state.tgUser.username || '',
-        }
-      : null);
+    const detected =
+      tgUserObj ||
+      (state.tgUser
+        ? {
+            telegram_id: state.tgUser.id,
+            full_name: `${state.tgUser.first_name || ''} ${state.tgUser.last_name || ''}`.trim(),
+            username: state.tgUser.username || '',
+          }
+        : null);
 
     if (detected && detected.telegram_id) {
       const box = $('bootstrapTgDetectedBox');
-      box.innerHTML = `Telegram profilingiz avtomatik aniqlandi: <strong>${escapeHtml(detected.full_name)}</strong> (ID: <strong class="tabular">${escapeHtml(detected.telegram_id)}</strong>)`;
+      box.innerHTML = `Telegram profilingiz aniqlandi: <strong>${escapeHtml(detected.full_name)}</strong> (ID: <strong class="tabular">${escapeHtml(detected.telegram_id)}</strong>)`;
       box.hidden = false;
       $('bootstrapTgIdInput').value = String(detected.telegram_id);
-      if (state.tgInitData) {
-        $('bootstrapTgIdInput').readOnly = true;
-      }
-      // Agar ismi mavjud nomzodga mos kelsa avtomatik tanlash
+      if (state.tgInitData) $('bootstrapTgIdInput').readOnly = true;
       const matched = list.find(
         (c) => c.full_name.toLowerCase() === String(detected.full_name || '').trim().toLowerCase()
       );
@@ -1458,6 +1566,11 @@
   }
 
   async function bootApplication() {
+    if (!state.tgInitData && new URLSearchParams(window.location.search).get('demo') === '1') {
+      await enterDemoMode();
+      return;
+    }
+
     showOnlyAuthCard('authLoadingCard');
     $('headerRoleBadge').textContent = 'Ulanmoqda';
     $('headerRoleBadge').className = 'badge badge-neutral badge-xs';
@@ -1480,7 +1593,6 @@
       state.botTokenConfigured = Boolean(status.bot_token_configured);
       if (status.server_now) syncServerClock(status.server_now);
 
-      // 1) Telegram Mini App ichida ochilgan bo'lsa — initData orqali avtomatik avtorizatsiya
       if (state.tgInitData) {
         const tgRes = await state.adapter.authTelegramWebApp(state.tgInitData);
         if (!tgRes.ok) {
@@ -1489,7 +1601,6 @@
           showAuthLoginError(tgRes.error || 'Telegram avtorizatsiyasida xatolik.');
           return;
         }
-
         if (tgRes.status === 'authenticated') {
           await finalizeAuthenticatedSession(tgRes, 'telegram_webapp');
           return;
@@ -1512,13 +1623,11 @@
         }
       }
 
-      // 2) Veb-brauzerda ochilganda: agar bazada hali birorta ham admin yo'q bo'lsa — Bootstrap oynasi
       if (!status.has_linked_admin) {
         openBootstrapWizard(status.bootstrap_candidates, null);
         return;
       }
 
-      // 3) Saqlangan sessiya tokenini tekshirish
       const savedToken = localStorage.getItem(STORAGE_KEYS.SESSION_TOKEN) || '';
       if (savedToken) {
         const sessRes = await state.adapter.validateSession(savedToken);
@@ -1530,7 +1639,6 @@
         localStorage.removeItem(STORAGE_KEYS.SESSION_TOKEN);
       }
 
-      // 4) Oddiy kirish ekrani (Telegram ID + PIN / 6-xonali kod / So'rov)
       showOnlyAuthCard('authLoginCard');
       $('headerRoleBadge').textContent = 'Kirish';
       $('headerRoleBadge').className = 'badge badge-neutral badge-xs';
@@ -1555,16 +1663,15 @@
       code === 'PGRST202' ||
       /rpc_auth_status|Could not find the function|schema cache|relation .* does not exist/i.test(msg)
     ) {
-      $('schemaErrorTitle').textContent = 'SQL jadvallar hali o\'rnatilmagan';
+      $('schemaErrorTitle').textContent = 'SQL v4 jadvallar hali o\'rnatilmagan';
       $('schemaErrorDesc').textContent =
-        'Supabase muvaffaqiyatli ulandi! Endi faqat ma\'lumotlar bazasi sxemasini ishga tushirish qoldi.';
+        'Supabase ulandi! Endi supabase/schema.sql faylini SQL Editor orqali ishga tushiring.';
       $('schemaErrorDetail').innerHTML =
-        'Supabase Dashboard → chap menyudan <strong>SQL Editor</strong> → <strong>+ New query</strong> ni bosing, <code>supabase/schema.sql</code> fayli ichidagi kodni joylashtirib <strong>Run</strong> bosing.';
+        'Supabase Dashboard → <strong>SQL Editor</strong> → <strong>+ New query</strong> → <code>supabase/schema.sql</code> kodini joylashtirib <strong>Run</strong> bosing.';
     } else {
       $('schemaErrorTitle').textContent = 'Supabase bilan ulanishda xatolik';
-      $('schemaErrorDesc').textContent =
-        'Project URL yoki Publishable/Anon kalit to\'g\'ri kiritilganini va internet aloqasini tekshiring.';
-      $('schemaErrorDetail').textContent = `Texnik tafsilot: ${msg || 'Noma\'lum tarmoq xatosi'}`;
+      $('schemaErrorDesc').textContent = 'Internet aloqasi yoki Supabase sozlamalarini tekshiring.';
+      $('schemaErrorDetail').textContent = `Texnik tafsilot: ${msg || 'Tarmoq xatosi'}`;
     }
   }
 
@@ -1592,30 +1699,70 @@
     state.viewAsEmployee = false;
 
     await refreshWorkspaceData();
+    startRealtimeSync();
   }
 
   async function enterDemoMode() {
+    stopRealtimeSync();
     state.mode = 'demo';
     state.adapter = createDemoAdapter();
     state.sessionToken = 'demo-session';
     state.viewAsEmployee = false;
     await refreshWorkspaceData();
-    showToast('Demo rejim ochildi', 'info');
+    showToast('Demo v4 rejimi ochildi', 'info');
   }
 
   // ==========================================================================
-  // 6. MA'LUMOTLARNI YUKLASH VA ASOSIY EKRANNI CHIZISH
+  // 6. MA'LUMOTLARNI SINXRON YUKLASH VA DAVR ORALIG'INI BOSHQARISH
   // ==========================================================================
 
-  async function refreshWorkspaceData() {
-    const res = await state.adapter.getWorkspaceData(state.sessionToken, null, null);
+  function computeRequestedDateBounds() {
+    const today = state.serverDate || formatTzParts(new Date(), 'Asia/Tashkent').date;
+    const prev = prevMonthRangeISO(today);
+    const candidatesFrom = [
+      prev.start,
+      state.empFromDate,
+      $('reportFromInput') ? $('reportFromInput').value : '',
+      $('logFromInput') ? $('logFromInput').value : '',
+      state.dailyDate,
+    ].filter(Boolean);
+
+    const candidatesTo = [
+      endOfMonthISO(today),
+      state.empToDate,
+      $('reportToInput') ? $('reportToInput').value : '',
+      $('logToInput') ? $('logToInput').value : '',
+      state.dailyDate,
+    ].filter(Boolean);
+
+    candidatesFrom.sort();
+    candidatesTo.sort();
+
+    return {
+      fromDate: candidatesFrom[0] || prev.start || null,
+      toDate: candidatesTo[candidatesTo.length - 1] || today || null,
+    };
+  }
+
+  async function refreshWorkspaceData(opts = {}) {
+    const bounds = computeRequestedDateBounds();
+    const res = await state.adapter.getWorkspaceData(state.sessionToken, bounds.fromDate, bounds.toDate);
     if (!res || !res.ok) {
-      throw new Error('Ma\'lumotlarni yuklab bo\'lmadi.');
+      if (!opts.silent) throw new Error('Ma\'lumotlarni yuklab bo\'lmadi.');
+      return;
     }
+
+    state.loadedFromDate = bounds.fromDate || '';
+    state.loadedToDate = bounds.toDate || '';
 
     state.me = res.me;
     state.users = Array.isArray(res.users) ? res.users : [];
     state.logs = Array.isArray(res.logs) ? res.logs : [];
+    state.shiftExits = Array.isArray(res.shift_exits) ? res.shift_exits : [];
+    state.taskRewards = Array.isArray(res.task_rewards) ? res.task_rewards : [];
+    state.payrollAdjustments = Array.isArray(res.payroll_adjustments) ? res.payroll_adjustments : [];
+    state.payPeriods = Array.isArray(res.pay_periods) ? res.pay_periods : [];
+    state.auditLogs = Array.isArray(res.audit_logs) ? res.audit_logs : [];
     state.settings = { ...DEFAULT_SETTINGS, ...(res.settings || {}) };
     state.botTokenConfigured = Boolean(res.bot_token_configured);
     syncServerClock(res.server_now);
@@ -1623,88 +1770,155 @@
     if (!state.dailyDate) state.dailyDate = state.serverDate;
     initDateFilterInputsIfNeeded();
     renderActiveWorkspace();
+
+    if (!$('empDetailModal').hidden && state.inspectingEmployeeId) {
+      renderEmpDetailModalContent(state.inspectingEmployeeId);
+    }
   }
 
   function initDateFilterInputsIfNeeded() {
     const today = state.serverDate;
     const monthStart = startOfMonthISO(today);
+    const monthEnd = endOfMonthISO(today);
+
+    if (!state.empFromDate) state.empFromDate = monthStart;
+    if (!state.empToDate) state.empToDate = monthEnd;
+    if (!$('empFromDateInput').value) $('empFromDateInput').value = state.empFromDate;
+    if (!$('empToDateInput').value) $('empToDateInput').value = state.empToDate;
+
     if (!$('dailyDateInput').value) $('dailyDateInput').value = state.dailyDate || today;
     if (!$('reportFromInput').value) $('reportFromInput').value = monthStart;
-    if (!$('reportToInput').value) $('reportToInput').value = today;
+    if (!$('reportToInput').value) $('reportToInput').value = monthEnd;
     if (!$('logFromInput').value) $('logFromInput').value = monthStart;
     if (!$('logToInput').value) $('logToInput').value = today;
   }
 
-  function updateHeaderBar() {
-    const badge = $('headerRoleBadge');
+  function getPeriodStatusForRange(fromDate, toDate) {
+    const key = String(fromDate || state.serverDate || '').slice(0, 7);
+    const sameMonth = key && toDate && String(toDate).slice(0, 7) === key;
+    const record = state.payPeriods.find((p) => p.period_key === key) || null;
+    return {
+      periodKey: key,
+      isSingleMonth: Boolean(sameMonth),
+      status: record ? record.status : 'OPEN',
+      record,
+    };
+  }
+
+  function renderPeriodBadgeHtml(status) {
+    if (status === 'PAID') return '<span class="badge badge-green">TO\'LANGAN (PAID)</span>';
+    if (status === 'LOCKED') return '<span class="badge badge-amber">QULFLANGAN (LOCKED)</span>';
+    return '<span class="badge badge-neutral">OCHIQ</span>';
+  }
+
+  function updateHeaderSubtitleOnly() {
     const sub = $('headerSubtitle');
+    if (!sub || !state.me) return;
+    sub.textContent = `${state.settings.office_name || 'Davomat'} • ${state.serverTime}`;
+  }
+
+  function updateHeaderBar() {
     if (!state.me) return;
-
+    const badge = $('headerRoleBadge');
     const isAdmin = state.me.role === 'admin';
-    if (isAdmin) {
-      badge.textContent = 'Admin';
-      badge.className = 'badge badge-blue badge-xs';
-    } else {
-      badge.textContent = 'Xodim';
-      badge.className = 'badge badge-green badge-xs';
-    }
 
-    const activeApprovedCount = state.users.filter((u) => u.is_active && u.is_approved).length;
-    if (isAdmin && !state.viewAsEmployee) {
-      sub.textContent = `${state.serverTime} • ${activeApprovedCount} xodim • ${state.settings.office_name}`;
-    } else {
-      sub.textContent = `${state.serverTime} • ${state.me.full_name}`;
+    badge.textContent = isAdmin ? 'Admin' : 'Xodim';
+    badge.className = isAdmin ? 'badge badge-blue badge-xs' : 'badge badge-green badge-xs';
+    updateHeaderSubtitleOnly();
+    updateRealtimePill(state.rtStatus);
+
+    $('profileSecurityBtn').hidden = false;
+    $('adminSelfCheckBtn').hidden = !isAdmin;
+    $('quickCopyBtn').hidden = !isAdmin || state.viewAsEmployee;
+    $('adminScheduleBar').hidden = !isAdmin || state.viewAsEmployee;
+    $('workStartInput').value = state.settings.work_start || '09:00';
+    $('workEndInput').value = state.settings.work_end || '18:00';
+
+    $('demoBanner').hidden = state.mode !== 'demo';
+    if (state.mode === 'demo') {
+      $('demoRoleEmployeeBtn').classList.toggle('is-active', state.demoRole === 'employee');
+      $('demoRoleAdminBtn').classList.toggle('is-active', state.demoRole === 'admin');
     }
   }
 
   function renderActiveWorkspace() {
     $('authSection').hidden = true;
-    $('profileSecurityBtn').hidden = false;
-
-    // Demo banner
-    const isDemo = state.mode === 'demo';
-    $('demoBanner').hidden = !isDemo;
-    if (isDemo) {
-      $('demoRoleEmployeeBtn').classList.toggle('is-active', state.demoRole === 'employee');
-      $('demoRoleAdminBtn').classList.toggle('is-active', state.demoRole === 'admin');
-    }
+    updateHeaderBar();
 
     const isAdmin = state.me && state.me.role === 'admin';
-    const showEmployeeScreen = !isAdmin || state.viewAsEmployee;
+    const showEmployeeView = !isAdmin || state.viewAsEmployee;
 
-    $('adminSelfCheckBtn').hidden = !isAdmin;
+    $('employeeWorkspace').hidden = !showEmployeeView;
+    $('employeeBottomNav').hidden = !showEmployeeView;
+    $('adminWorkspace').hidden = showEmployeeView;
+    $('adminBottomNav').hidden = showEmployeeView;
     $('empBackBanner').hidden = !(isAdmin && state.viewAsEmployee);
-    $('quickCopyBtn').hidden = showEmployeeScreen;
-    $('adminScheduleBar').hidden = showEmployeeScreen;
 
-    $('workStartInput').value = state.settings.work_start || '08:45';
-    $('workEndInput').value = state.settings.work_end || '18:30';
-
-    if (showEmployeeScreen) {
-      $('adminWorkspace').hidden = true;
-      $('adminBottomNav').hidden = true;
-      $('employeeWorkspace').hidden = false;
-      $('employeeBottomNav').hidden = false;
+    if (showEmployeeView) {
       renderEmployeeWorkspace();
     } else {
-      $('employeeWorkspace').hidden = true;
-      $('employeeBottomNav').hidden = true;
-      $('adminWorkspace').hidden = false;
-      $('adminBottomNav').hidden = false;
-      populateEmployeeSelects();
-      renderAdminDaily();
-      renderAdminReport();
-      renderAdminJournal();
-      renderAdminTeamAndSettings();
-      updateAdminNavBadges();
+      renderAdminWorkspace();
     }
-
-    updateHeaderBar();
   }
 
   // ==========================================================================
-  // 7. XODIM (EMPLOYEE) WORKSPACE RENDER & SELFI + GPS YUBORISH
+  // 7. XODIM ISHCHI MAYDONI (1A: Bugun, 1B: Ish haqi va Jadval, 1C: HR Profil)
   // ==========================================================================
+
+  function renderStatusBadgeHtml(status) {
+    if (status === 'Ishda') return '<span class="badge badge-green">Ishda</span>';
+    if (status === 'Ruxsatli') return '<span class="badge badge-blue">Ruxsatli</span>';
+    if (status === 'Dam olish') return '<span class="badge badge-neutral">Dam olish</span>';
+    if (status === 'Sababsiz kelmadi') return '<span class="badge badge-red">Sababsiz kelmadi</span>';
+    return '<span class="badge badge-neutral">Belgilanmagan</span>';
+  }
+
+  function renderVerificationBadgeHtml(vStatus) {
+    if (vStatus === 'approved') return '<span class="badge badge-green">Selfi tasdiqlangan</span>';
+    if (vStatus === 'rejected') return '<span class="badge badge-red">Selfi rad etilgan</span>';
+    if (vStatus === 'pending') return '<span class="badge badge-amber">Selfi kutmoqda</span>';
+    return '<span class="badge badge-neutral">Admin kiritgan</span>';
+  }
+
+  function renderDistanceBadgeHtml(dist, lat, lng, prefix = '') {
+    if (dist === null || dist === undefined || dist === '') return '';
+    const outside = Number(dist) > (Number(state.settings.geofence_radius_m) || 100);
+    const cls = outside ? 'badge-red' : 'badge-green';
+    const label = `${prefix}GPS: ${dist} m`;
+    if (lat !== null && lat !== undefined && lng !== null && lng !== undefined) {
+      return `<a href="${escapeHtml(googleMapsUrl(lat, lng))}" target="_blank" rel="noopener noreferrer" class="badge ${cls} tabular">${escapeHtml(label)} ↗</a>`;
+    }
+    return `<span class="badge ${cls} tabular">${escapeHtml(label)}</span>`;
+  }
+
+  function isLogOutsideRadius(log) {
+    if (!log) return false;
+    const r = Number(state.settings.geofence_radius_m) || 100;
+    const inOut = log.distance_meters !== null && log.distance_meters !== undefined && Number(log.distance_meters) > r;
+    const outOut =
+      log.check_out_distance_meters !== null &&
+      log.check_out_distance_meters !== undefined &&
+      Number(log.check_out_distance_meters) > r;
+    return inOut || outOut;
+  }
+
+  function renderArrivalTimingBadge(log, showOnTime = true) {
+    if (!log || log.status !== 'Ishda' || !log.arrival_time) return '';
+    const late = Number(log.late_minutes || 0);
+    const earlyIn = Number(log.early_arrival_minutes || 0);
+    if (late > 0) return `<span class="badge badge-amber tabular">Kech: +${late} daq</span>`;
+    if (earlyIn > 0) return `<span class="badge badge-blue tabular">Erta keldi: ${earlyIn} daq</span>`;
+    return showOnTime ? '<span class="badge badge-green">Vaqtida keldi</span>' : '';
+  }
+
+  function renderDepartureTimingBadge(log, showOnTime = true) {
+    if (!log || log.status !== 'Ishda' || !log.departure_time) return '';
+    const earlyOut = Number(log.early_minutes || 0);
+    const lateOut = Number(log.late_departure_minutes || 0);
+    if (earlyOut > 0) return `<span class="badge badge-amber tabular">Erta ketdi: -${earlyOut} daq</span>`;
+    if (lateOut > 0) return `<span class="badge badge-blue tabular">Kech ketdi: +${lateOut} daq</span>`;
+    return showOnTime ? '<span class="badge badge-green">Vaqtida ketdi</span>' : '';
+  }
 
   function renderEmployeeWorkspace() {
     const me = state.me;
@@ -1712,18 +1926,17 @@
 
     $('empAvatar').textContent = getInitials(me.full_name);
     $('empName').textContent = me.full_name;
-    const handle = me.telegram_username ? ` • @${me.telegram_username.replace(/^@/, '')}` : '';
-    $('empMeta').textContent = `Telegram ID: ${me.telegram_id || '—'}${handle}`;
-    $('empRoleBadge').textContent = me.role === 'admin' ? 'Admin' : 'Xodim';
+    const tgMeta = me.telegram_id ? `ID: ${me.telegram_id}` : 'TG bog\'lanmagan';
+    $('empMeta').textContent = `${me.position_title || 'Xodim'} • ${tgMeta}`;
+    $('empRoleBadge').textContent = me.role === 'admin' ? 'Admin' : me.position_title || 'Xodim';
 
     $('empDateMetric').textContent = formatDateShortUz(state.serverDate);
     $('empTimeMetric').textContent = state.serverTime;
-    $('empScheduleMetric').textContent = `${state.settings.work_start}–${state.settings.work_end}`;
-    $('empRadiusMetric').textContent = `${state.settings.geofence_radius_m} m`;
+    $('empScheduleMetric').textContent = `${P.formatUzs(me.hourly_rate_uzs || 0, false)} / ${me.standard_daily_hours || 9}s`;
+    $('empRadiusMetric').textContent = `${state.settings.geofence_radius_m || 100} m`;
 
-    const todayLog = state.logs.find(
-      (l) => l.user_id === me.id && l.work_date === state.serverDate
-    );
+    const todayLog = state.logs.find((l) => l.user_id === me.id && l.work_date === state.serverDate) || null;
+    const todayExits = todayLog ? state.shiftExits.filter((e) => e.attendance_id === todayLog.id) : [];
 
     const hasIn = Boolean(todayLog && (todayLog.check_in_at || todayLog.arrival_time));
     const hasOut = Boolean(todayLog && (todayLog.check_out_at || todayLog.departure_time));
@@ -1742,57 +1955,76 @@
       ? `Ketish yozilgan (${todayLog.departure_time})`
       : 'Ishdan ketishni belgilash';
 
-    renderEmployeeTodayCard(todayLog);
-    renderEmployeeHistory();
+    renderEmployeeMidShiftExitBox(todayLog, todayExits);
+    renderEmployeeTodayCard(todayLog, todayExits);
+    renderEmployeePayrollTab();
+    renderEmployeeHrInfoTab();
   }
 
-  function renderVerificationBadgeHtml(vStatus) {
-    if (vStatus === 'approved') return '<span class="badge badge-green">Selfi tasdiqlangan</span>';
-    if (vStatus === 'rejected') return '<span class="badge badge-red">Selfi rad etilgan</span>';
-    if (vStatus === 'pending') return '<span class="badge badge-amber">Selfi tekshirilmoqda</span>';
-    return '<span class="badge badge-neutral">Admin kiritgan</span>';
+  function renderEmployeeMidShiftExitBox(todayLog, todayExits) {
+    const card = $('empMidShiftExitCard');
+    const isActiveShift = Boolean(todayLog && todayLog.status === 'Ishda' && todayLog.arrival_time && !todayLog.departure_time);
+
+    if (!isActiveShift && !todayExits.length) {
+      card.hidden = true;
+      return;
+    }
+
+    card.hidden = false;
+    const activeExit = todayExits.find((e) => !e.return_time) || null;
+
+    if (!isActiveShift) {
+      $('empExitStartWrap').hidden = true;
+      $('empExitReturnWrap').hidden = true;
+      $('empActiveExitBadge').textContent = 'Smena yopilgan';
+      $('empActiveExitBadge').className = 'badge badge-neutral';
+    } else if (activeExit) {
+      $('empExitStartWrap').hidden = true;
+      $('empExitReturnWrap').hidden = false;
+      $('empActiveExitBadge').textContent = 'Chiqishda';
+      $('empActiveExitBadge').className = 'badge badge-amber';
+      $('empActiveExitInfo').textContent = `${activeExit.exit_time} da chiqdingiz (${activeExit.reason || 'Sababsiz'})`;
+    } else {
+      $('empExitStartWrap').hidden = false;
+      $('empExitReturnWrap').hidden = true;
+      $('empActiveExitBadge').textContent = 'Smenada';
+      $('empActiveExitBadge').className = 'badge badge-green';
+    }
+
+    $('empTodayExitsList').innerHTML = todayExits
+      .map((ex) => {
+        const typeBadge =
+          ex.status === 'rejected'
+            ? '<span class="badge badge-red">Rad etilgan</span>'
+            : ex.is_paid && ex.status === 'approved'
+            ? '<span class="badge badge-green">To\'lanadigan</span>'
+            : `<span class="badge badge-amber">To'lanmaydigan${ex.return_time ? ` (-${ex.duration_minutes} daq)` : ''}</span>`;
+        return `
+          <div class="exit-chip-row">
+            <div class="exit-chip-main">
+              <strong>${escapeHtml(ex.exit_time)} → ${escapeHtml(ex.return_time || '...')}</strong>
+              ${typeBadge}
+              <span>${escapeHtml(ex.reason || '')}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
   }
 
-  function renderDistanceBadgeHtml(distMeters, lat, lng, labelPrefix = '') {
-    if (distMeters === null || distMeters === undefined) return '';
-    const radius = Number(state.settings.geofence_radius_m) || 100;
-    const outside = Number(distMeters) > radius;
-    const cls = outside ? 'badge-red' : 'badge-green';
-    const txt = outside
-      ? `${labelPrefix}Ishxonadan ${distMeters} m uzoqda`
-      : `${labelPrefix}Ishxonada (${distMeters} m)`;
-    const mapLink =
-      lat !== null && lat !== undefined && lng !== null && lng !== undefined
-        ? ` <a href="${googleMapsUrl(lat, lng)}" target="_blank" rel="noopener noreferrer" class="badge badge-blue">Xaritada ko'rish</a>`
-        : '';
-    return `<span class="badge ${cls} tabular">${escapeHtml(txt)}</span>${mapLink}`;
-  }
-
-  function renderStatusBadgeHtml(status) {
-    if (status === 'Ishda') return '<span class="badge badge-green">Ishda</span>';
-    if (status === 'Ruxsatli') return '<span class="badge badge-blue">Ruxsatli</span>';
-    if (status === 'Dam olish') return '<span class="badge badge-neutral">Dam olish</span>';
-    if (status === 'Sababsiz kelmadi') return '<span class="badge badge-red">Sababsiz kelmadi</span>';
-    return '<span class="badge badge-neutral">Belgilanmagan</span>';
-  }
-
-  function renderEmployeeTodayCard(log) {
+  function renderEmployeeTodayCard(log, exits) {
     const card = $('empTodayResultCard');
     if (!log) {
       card.innerHTML = `
-        <h3 class="section-title mb-xs">Bugungi holat</h3>
+        <h3 class="section-title mb-xs">Bugungi smena</h3>
         <p class="section-desc mb-0">Bugun hali davomat qayd etilmagan. Ishga kelgach <strong>"Keldim (Selfi)"</strong> tugmasini bosing.</p>
       `;
       return;
     }
 
-    const lateBadge = renderArrivalTimingBadge(log, true);
-    const earlyBadge = renderDepartureTimingBadge(log, true);
-
-    const penaltyHtml =
-      log.penalty_status && log.penalty_status !== "Yo'q"
-        ? `<span class="badge badge-red">${escapeHtml(log.penalty_status)}${log.penalty_reason ? ': ' + escapeHtml(log.penalty_reason) : ''} (${escapeHtml(log.punishment_status)})</span>`
-        : '';
+    const calc = P.computeShiftBreakdown(log, exits, state.me, state.settings);
+    const openBadge = calc.isOpenShift ? '<span class="badge badge-blue">Ochiq smena (ketish kutilmoqda)</span>' : '';
+    const longBadge = calc.flaggedLongShift ? '<span class="badge badge-red">14+ soat tekshiruv!</span>' : '';
 
     const rejectHtml =
       log.verification_status === 'rejected' && log.rejection_reason
@@ -1801,24 +2033,29 @@
 
     card.innerHTML = `
       <div class="flex-between">
-        <h3 class="section-title">Bugungi qayd</h3>
+        <h3 class="section-title">Bugungi smena</h3>
         ${renderStatusBadgeHtml(log.status)}
       </div>
       <div class="badge-row">
-        ${lateBadge}
-        ${earlyBadge}
+        ${openBadge}
+        ${longBadge}
+        ${renderArrivalTimingBadge(log, true)}
+        ${renderDepartureTimingBadge(log, true)}
         ${renderVerificationBadgeHtml(log.verification_status)}
         ${renderDistanceBadgeHtml(log.distance_meters, log.lat, log.lng)}
-        ${penaltyHtml}
       </div>
-      <div class="time-strip">
+      <div class="time-strip cols-3">
         <div>
-          <div class="time-cell-label">Kelgan vaqt</div>
+          <div class="time-cell-label">Keldi</div>
           <div class="time-cell-val">${escapeHtml(log.arrival_time || '—:—')}</div>
         </div>
         <div>
-          <div class="time-cell-label">Ketgan vaqt</div>
+          <div class="time-cell-label">Ketdi</div>
           <div class="time-cell-val">${escapeHtml(log.departure_time || '—:—')}</div>
+        </div>
+        <div>
+          <div class="time-cell-label">Hisoblangan</div>
+          <div class="time-cell-val">${calc.isOpenShift ? 'Yopilgach' : escapeHtml(P.formatUzs(calc.totalShiftPayUzs))}</div>
         </div>
       </div>
       <div class="media-row">
@@ -1844,111 +2081,369 @@
     `;
   }
 
-  function renderEmployeeHistory() {
+  function buildPayrollLedgerHtml(summary, options = {}) {
+    const isAdmin = Boolean(options.isAdmin);
+    const isLocked = Boolean(options.isLocked);
+    const u = summary.user;
+
+    const rewardsSubHtml = summary.taskRewardsList.length
+      ? `<div class="ledger-subitems">
+          ${summary.taskRewardsList
+            .map(
+              (r) => `
+              <div class="ledger-subitem">
+                <span>${escapeHtml(formatDateShortUz(r.work_date))} — ${escapeHtml(r.task_title)}</span>
+                <span style="display:inline-flex; align-items:center; gap:6px;">
+                  <strong>+${escapeHtml(P.formatUzs(r.amount_uzs))}</strong>
+                  ${isAdmin && !isLocked ? `<button type="button" class="text-btn" data-edit-reward="${escapeHtml(r.id)}">✎</button>` : ''}
+                </span>
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const bonusesSubHtml = summary.bonusesList.length
+      ? `<div class="ledger-subitems">
+          ${summary.bonusesList
+            .map(
+              (b) => `
+              <div class="ledger-subitem">
+                <span>${escapeHtml(formatDateShortUz(b.work_date))} — ${escapeHtml(b.title)}</span>
+                <span style="display:inline-flex; align-items:center; gap:6px;">
+                  <strong>+${escapeHtml(P.formatUzs(b.amount_uzs))}</strong>
+                  ${isAdmin && !isLocked ? `<button type="button" class="text-btn" data-edit-adj="${escapeHtml(b.id)}">✎</button>` : ''}
+                </span>
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const penaltiesSubHtml = summary.penaltiesList.length
+      ? `<div class="ledger-subitems">
+          ${summary.penaltiesList
+            .map(
+              (p) => `
+              <div class="ledger-subitem">
+                <span>${escapeHtml(formatDateShortUz(p.work_date))} — ${escapeHtml(p.title)}</span>
+                <span style="display:inline-flex; align-items:center; gap:6px;">
+                  <strong>-${escapeHtml(P.formatUzs(p.amount_uzs))}</strong>
+                  ${isAdmin && !isLocked ? `<button type="button" class="text-btn" data-edit-adj="${escapeHtml(p.id)}">✎</button>` : ''}
+                </span>
+              </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const openNotice =
+      summary.openShiftsCount > 0
+        ? `<div class="alert-box alert-info mb-sm">
+            Diqqat: <strong>${summary.openShiftsCount} ta ochiq smena</strong> hali ketish bilan yopilmagani uchun yakuniy to'lovga qo'shilmadi.
+          </div>`
+        : '';
+
+    const longNotice =
+      summary.flaggedLongShiftsCount > 0
+        ? `<div class="alert-box alert-error mb-sm">
+            Tekshiruv talab etiladi: <strong>${summary.flaggedLongShiftsCount} ta smena</strong> 14 soatdan oshgan!
+          </div>`
+        : '';
+
+    const heroHtml = `
+      ${openNotice}
+      ${longNotice}
+      <div class="payroll-hero">
+        <div class="payroll-hero-top">
+          <div>
+            <div class="payroll-hero-label">To'lanadigan sof ish haqi (Net Payable)</div>
+            <div class="payroll-hero-amount">${escapeHtml(P.formatUzs(summary.netPayableUzs))}</div>
+          </div>
+          <span class="badge badge-blue tabular">${escapeHtml(P.formatUzs(u.hourly_rate_uzs || 0))}/soat</span>
+        </div>
+        <div class="payroll-hero-formula tabular">
+          Me'yor (${escapeHtml(P.formatUzs(summary.regularPayUzs, false))}) + Overtime (${escapeHtml(P.formatUzs(summary.overtimePayUzs, false))}) + Vazifalar (${escapeHtml(P.formatUzs(summary.taskRewardsTotalUzs, false))}) + Bonus (${escapeHtml(P.formatUzs(summary.bonusesTotalUzs, false))}) − Jarima (${escapeHtml(P.formatUzs(summary.penaltiesTotalUzs, false))})
+        </div>
+      </div>
+    `;
+
+    const ledgerHtml = `
+      <div class="ledger-list">
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">1. Me'yoriy soatlar haqi (1.0x)</div>
+            <div class="ledger-sub">${escapeHtml(summary.regularHours)} soat (${escapeHtml(P.formatDurationUz(summary.regularMinutes))}) • Kunlik me'yor: ${escapeHtml(u.standard_daily_hours || 9)} soat</div>
+          </div>
+          <div class="ledger-amount is-pos">+${escapeHtml(P.formatUzs(summary.regularPayUzs))}</div>
+        </div>
+
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">2. Qo'shimcha ish haqi (Overtime ${escapeHtml(u.overtime_multiplier || 1)}x)</div>
+            <div class="ledger-sub">${escapeHtml(summary.overtimeHours)} soat (${escapeHtml(P.formatDurationUz(summary.overtimeMinutes))})${summary.unapprovedOvertimeMinutes > 0 ? ` • Tasdiqlanmagan: ${summary.unapprovedOvertimeMinutes} daq` : ''}</div>
+          </div>
+          <div class="ledger-amount ${summary.overtimePayUzs > 0 ? 'is-pos' : 'is-muted'}">+${escapeHtml(P.formatUzs(summary.overtimePayUzs))}</div>
+        </div>
+
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">3. Smena ichidagi vaqtincha chiqishlar</div>
+            <div class="ledger-sub">
+              To'lanmaydigan: <strong>-${summary.unpaidExitMinutes} daq</strong> (soatdan chegirildi) • To'lanadigan: <strong>${summary.paidExitMinutes} daq</strong> (saqlandi)
+            </div>
+          </div>
+          <div class="ledger-amount is-muted">${summary.exitsCount} ta qayd</div>
+        </div>
+
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">4. Qo'shimcha vazifa mukofotlari (${summary.taskRewardsList.length})</div>
+            <div class="ledger-sub">Soatbay ishdan tashqari bajarilgan bir martalik ishlar</div>
+            ${rewardsSubHtml}
+          </div>
+          <div class="ledger-amount ${summary.taskRewardsTotalUzs > 0 ? 'is-pos' : 'is-muted'}">+${escapeHtml(P.formatUzs(summary.taskRewardsTotalUzs))}</div>
+        </div>
+
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">5. Bonus va rag'batlar (${summary.bonusesList.length})</div>
+            ${bonusesSubHtml}
+          </div>
+          <div class="ledger-amount ${summary.bonusesTotalUzs > 0 ? 'is-pos' : 'is-muted'}">+${escapeHtml(P.formatUzs(summary.bonusesTotalUzs))}</div>
+        </div>
+
+        <div class="ledger-row">
+          <div class="ledger-main">
+            <div class="ledger-title">6. Jarima va chegirmalar (${summary.penaltiesList.length})</div>
+            ${penaltiesSubHtml}
+          </div>
+          <div class="ledger-amount ${summary.penaltiesTotalUzs > 0 ? 'is-neg' : 'is-muted'}">-${escapeHtml(P.formatUzs(summary.penaltiesTotalUzs))}</div>
+        </div>
+
+        <div class="ledger-row is-total">
+          <div class="ledger-main">
+            <div class="ledger-title">Jami to'lanadigan sof maosh</div>
+            <div class="ledger-sub">${summary.workedShiftsCount} ta yopilgan smena (${escapeHtml(summary.netWorkedHours)} sof soat)</div>
+          </div>
+          <div class="ledger-amount">${escapeHtml(P.formatUzs(summary.netPayableUzs))}</div>
+        </div>
+      </div>
+    `;
+
+    return { heroHtml, ledgerHtml };
+  }
+
+  function renderEmployeePayrollTab() {
     const me = state.me;
     if (!me) return;
 
-    const today = state.serverDate;
-    let fromDate = null;
-    if (state.empRange === 'month') fromDate = startOfMonthISO(today);
-    else if (state.empRange === 'week') fromDate = shiftDateISO(today, -6);
+    const fromDate = state.empFromDate || startOfMonthISO(state.serverDate);
+    const toDate = state.empToDate || endOfMonthISO(state.serverDate);
+    const periodInfo = getPeriodStatusForRange(fromDate, toDate);
 
-    const myLogs = state.logs
-      .filter((l) => l.user_id === me.id && (!fromDate || l.work_date >= fromDate))
-      .sort((a, b) => (a.work_date < b.work_date ? 1 : -1));
+    const pBadge = $('empPeriodStatusBadge');
+    pBadge.textContent =
+      periodInfo.status === 'PAID'
+        ? 'TO\'LANGAN'
+        : periodInfo.status === 'LOCKED'
+        ? 'QULFLANGAN'
+        : 'OCHIQ';
+    pBadge.className = `badge ${
+      periodInfo.status === 'PAID'
+        ? 'badge-green'
+        : periodInfo.status === 'LOCKED'
+        ? 'badge-amber'
+        : 'badge-neutral'
+    }`;
 
-    let presentDays = 0;
-    let onTimeDays = 0;
-    let totalLate = 0;
-    let totalEarlyIn = 0;
-    let totalLateOut = 0;
-    let unpaidCount = 0;
+    const summary = P.computeEmployeePayroll({
+      user: me,
+      logs: state.logs,
+      exits: state.shiftExits,
+      rewards: state.taskRewards,
+      adjustments: state.payrollAdjustments,
+      fromDate,
+      toDate,
+      settings: state.settings,
+    });
 
-    for (const l of myLogs) {
-      if (l.status === 'Ishda') {
-        presentDays++;
-        if (l.late_minutes === 0 && l.arrival_time) onTimeDays++;
-        totalLate += Number(l.late_minutes || 0);
-        totalEarlyIn += getLogEarlyArrivalMinutes(l);
-        totalLateOut += getLogLateDepartureMinutes(l);
-      }
-      if (l.punishment_status === "O'tamagan") unpaidCount++;
-    }
+    const { heroHtml, ledgerHtml } = buildPayrollLedgerHtml(summary, { isAdmin: false });
+    $('empPayrollHeroWrap').innerHTML = heroHtml;
+    $('empPayrollLedgerWrap').innerHTML = ledgerHtml;
 
-    const totalExtra = totalEarlyIn + totalLateOut;
-
-    $('empKpiGrid').innerHTML = `
-      <div class="kpi-card"><div class="kpi-val">${presentDays}</div><div class="kpi-label">Ishda (kun)</div></div>
-      <div class="kpi-card"><div class="kpi-val">${onTimeDays}</div><div class="kpi-label">Vaqtida keldi</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalLate} daq</div><div class="kpi-label">Jami kechikish</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalEarlyIn} daq</div><div class="kpi-label">Erta kelish</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalLateOut} daq</div><div class="kpi-label">Kech ketish</div></div>
-      <div class="kpi-card"><div class="kpi-val">+${totalExtra} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
-    `;
-
-    const listEl = $('empHistoryList');
-    if (!myLogs.length) {
-      listEl.innerHTML = '<div class="card empty-box">Tanlangan davrda yozuvlar topilmadi.</div>';
+    const tbody = $('empShiftTableBody');
+    if (!summary.dailyRows.length) {
+      tbody.innerHTML = '<tr><td colspan="7">Tanlangan davrda smenalar mavjud emas.</td></tr>';
+      $('empHistoryList').innerHTML = '';
       return;
     }
 
-    listEl.innerHTML = myLogs
-      .map((l) => {
-        const arrBadge = renderArrivalTimingBadge(l, false);
-        const depBadge = renderDepartureTimingBadge(l, false);
-        const penTxt =
-          l.penalty_status && l.penalty_status !== "Yo'q"
-            ? `<span class="badge badge-red">${escapeHtml(l.penalty_status)}${l.penalty_reason ? ': ' + escapeHtml(l.penalty_reason) : ''} (${escapeHtml(l.punishment_status)})</span>`
-            : '';
+    tbody.innerHTML = summary.dailyRows
+      .map(({ log, exits, calc }) => {
+        const exitsLabel = exits.length
+          ? `${calc.unpaidExitMinutes > 0 ? `-${calc.unpaidExitMinutes}d` : ''}${
+              calc.paidExitMinutes > 0 ? ` (+${calc.paidExitMinutes}d ruxsat)` : ''
+            }` || `${exits.length} ta`
+          : '—';
+        const hoursLabel = calc.isOpenShift
+          ? 'Ochiq smena'
+          : log.status !== 'Ishda'
+          ? '—'
+          : `${P.formatHoursDecimal(calc.regularMinutes)}s${
+              calc.overtimeMinutes > 0 ? ` + ${P.formatHoursDecimal(calc.overtimeMinutes)}s OT` : ''
+            }`;
+        const payLabel = calc.isOpenShift
+          ? 'Kutilmoqda'
+          : log.status !== 'Ishda'
+          ? '0'
+          : P.formatUzs(calc.totalShiftPayUzs, false);
+
+        return `
+          <tr>
+            <td><strong>${escapeHtml(formatDateShortUz(log.work_date))}</strong></td>
+            <td>${escapeHtml(log.status)}${calc.flaggedLongShift ? ' ⚠️14+' : ''}</td>
+            <td>${escapeHtml(log.arrival_time || '—')} – ${escapeHtml(log.departure_time || '—')}</td>
+            <td>${escapeHtml(exitsLabel)}</td>
+            <td>${escapeHtml(hoursLabel)}</td>
+            <td>${escapeHtml(P.formatUzs(calc.hourlyRate, false))}</td>
+            <td><strong>${escapeHtml(payLabel)}</strong></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    $('empHistoryList').innerHTML = summary.dailyRows
+      .map(({ log, exits, calc }) => {
+        const exitsHtml = exits.length
+          ? `<div class="exit-list">
+              ${exits
+                .map(
+                  (ex) => `
+                  <div class="exit-chip-row">
+                    <div class="exit-chip-main">
+                      <span>Chiqish: <strong>${escapeHtml(ex.exit_time)}–${escapeHtml(ex.return_time || '...')}</strong></span>
+                      <span class="badge ${ex.is_paid && ex.status === 'approved' ? 'badge-green' : 'badge-amber'}">
+                        ${ex.is_paid && ex.status === 'approved' ? 'To\'lanadigan' : `-${ex.duration_minutes} daq`}
+                      </span>
+                      <span>${escapeHtml(ex.reason || '')}</span>
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
 
         return `
           <article class="item-card">
             <div class="item-head">
               <div>
-                <div class="item-title tabular">${escapeHtml(formatDateShortUz(l.work_date))}</div>
-                <div class="item-sub">${escapeHtml(formatDateHumanUz(l.work_date))}</div>
+                <div class="item-title tabular">${escapeHtml(formatDateShortUz(log.work_date))} • ${escapeHtml(formatDateHumanUz(log.work_date))}</div>
+                <div class="item-sub tabular">Stavka snapshot: ${escapeHtml(P.formatUzs(calc.hourlyRate))}/soat • Me'yor: ${escapeHtml(calc.standardHours)}s • OT: ${escapeHtml(calc.overtimeMultiplier)}x</div>
               </div>
-              ${renderStatusBadgeHtml(l.status)}
+              <strong>${calc.isOpenShift ? 'Ochiq' : escapeHtml(P.formatUzs(calc.totalShiftPayUzs))}</strong>
             </div>
             <div class="badge-row">
-              ${arrBadge}
-              ${depBadge}
-              ${renderVerificationBadgeHtml(l.verification_status)}
-              ${renderDistanceBadgeHtml(l.distance_meters, l.lat, l.lng)}
-              ${penTxt}
+              ${renderStatusBadgeHtml(log.status)}
+              ${calc.isOpenShift ? '<span class="badge badge-blue">Ochiq smena</span>' : ''}
+              ${calc.flaggedLongShift ? '<span class="badge badge-red">14+ soat!</span>' : ''}
+              ${renderArrivalTimingBadge(log, false)}
+              ${renderDepartureTimingBadge(log, false)}
+              ${renderVerificationBadgeHtml(log.verification_status)}
             </div>
-            ${
-              l.status === 'Ishda'
-                ? `<div class="time-strip">
-                    <div><div class="time-cell-label">Keldi</div><div class="time-cell-val">${escapeHtml(l.arrival_time || '—:—')}</div></div>
-                    <div><div class="time-cell-label">Ketdi</div><div class="time-cell-val">${escapeHtml(l.departure_time || '—:—')}</div></div>
-                  </div>`
-                : ''
-            }
-            <div class="media-row">
-              ${
-                l.check_in_selfie_url
-                  ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(l.id)}" data-selfie-kind="in">
-                      <img src="${escapeHtml(l.check_in_selfie_url)}" alt="" class="selfie-thumb-img">
-                      <span>Kelish</span>
-                    </button>`
-                  : ''
-              }
-              ${
-                l.check_out_selfie_url
-                  ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(l.id)}" data-selfie-kind="out">
-                      <img src="${escapeHtml(l.check_out_selfie_url)}" alt="" class="selfie-thumb-img">
-                      <span>Ketish</span>
-                    </button>`
-                  : ''
-              }
-            </div>
-            ${l.note ? `<div class="item-note">${escapeHtml(l.note)}</div>` : ''}
+            ${exitsHtml}
+            ${log.note ? `<div class="item-note">${escapeHtml(log.note)}</div>` : ''}
           </article>
         `;
       })
       .join('');
   }
+
+  function buildHrGridHtml(u, isAdminView = false) {
+    const statusText = u.employment_status === 'inactive' || !u.is_active ? 'Arxivlangan / Nofaol' : 'Faol (Active)';
+    const cardDisplay = isAdminView
+      ? u.payment_notes || 'Kiritilmagan'
+      : P.maskPaymentNotes(u.payment_notes) || 'Kiritilmagan';
+
+    return `
+      <div class="hr-cell">
+        <div class="hr-label">To'liq ism</div>
+        <div class="hr-val">${escapeHtml(u.full_name || '—')}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Lavozim va Holat</div>
+        <div class="hr-val">${escapeHtml(u.position_title || 'Xodim')} • ${escapeHtml(statusText)}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Soatlik stavka</div>
+        <div class="hr-val">${escapeHtml(P.formatUzs(u.hourly_rate_uzs || 0))}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Me'yoriy kunlik soat / OT</div>
+        <div class="hr-val">${escapeHtml(u.standard_daily_hours || 9)} soat • ${escapeHtml(u.overtime_multiplier || 1)}x overtime</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Telefon raqami</div>
+        <div class="hr-val">${escapeHtml(u.phone || 'Kiritilmagan')}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Telegram ID / Username</div>
+        <div class="hr-val">${u.telegram_id ? escapeHtml(u.telegram_id) : 'Bog\'lanmagan'}${u.telegram_username ? ` (@${escapeHtml(u.telegram_username)})` : ''}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Ishga kirgan sana</div>
+        <div class="hr-val">${u.hire_date ? escapeHtml(formatDateShortUz(u.hire_date)) : 'Kiritilmagan'}</div>
+      </div>
+      <div class="hr-cell">
+        <div class="hr-label">Favqulodda aloqa</div>
+        <div class="hr-val">${escapeHtml(u.emergency_contact || 'Kiritilmagan')}</div>
+      </div>
+      <div class="hr-cell span-2">
+        <div class="hr-label">To'lov / Karta ma'lumoti</div>
+        <div class="hr-val">${escapeHtml(cardDisplay)}</div>
+      </div>
+      ${
+        isAdminView && u.hr_notes
+          ? `<div class="hr-cell span-2">
+              <div class="hr-label">Ichki HR eslatma (Faqat Admin)</div>
+              <div class="hr-val">${escapeHtml(u.hr_notes)}</div>
+            </div>`
+          : ''
+      }
+    `;
+  }
+
+  function renderEmployeeHrInfoTab() {
+    const me = state.me;
+    if (!me) return;
+    $('empHrProfileGrid').innerHTML = buildHrGridHtml(me, false);
+
+    const myAudits = state.auditLogs || [];
+    const listEl = $('empAuditList');
+    if (!myAudits.length) {
+      listEl.innerHTML = '<div class="empty-box">Hozircha o\'zgarishlar qayd etilmagan.</div>';
+      return;
+    }
+
+    listEl.innerHTML = myAudits
+      .slice(0, 25)
+      .map(
+        (a) => `
+        <div class="audit-card">
+          <div class="audit-top">
+            <span class="audit-actor">${escapeHtml(a.actor_name || 'Admin')} • <span class="badge badge-neutral badge-xs">${escapeHtml(a.action)}</span></span>
+            <span class="audit-time">${escapeHtml(formatAuditTimestamp(a.created_at))}</span>
+          </div>
+          <div class="audit-reason">${escapeHtml(a.reason || a.target_table)}</div>
+        </div>
+      `
+      )
+      .join('');
+  }
+
+  // ==========================================================================
+  // 8. JONLI OLD KAMERA VA SELFI TASDIQLASH OYNASI
+  // ==========================================================================
 
   function stopCameraStream() {
     if (state.cameraStream) {
@@ -2017,8 +2512,6 @@
     $('cameraRetryBtn').hidden = true;
     $('cameraCaptureBtn').textContent = 'Suratga olish';
 
-    // Agar kamera oqimi allaqachon faol bo'lsa (masalan "Qayta olish" bosilganda),
-    // ruxsatni qayta so'ramasdan mavjud oqimni darhol davom ettirish
     if (hasActiveCameraStream()) {
       const video = $('cameraVideo');
       $('cameraOverlayState').hidden = true;
@@ -2026,9 +2519,7 @@
       $('cameraCaptureBtn').disabled = false;
       openModal('cameraCaptureModal');
       try {
-        if (video.srcObject !== state.cameraStream) {
-          video.srcObject = state.cameraStream;
-        }
+        if (video.srcObject !== state.cameraStream) video.srcObject = state.cameraStream;
         await video.play();
       } catch (_) {}
       state.cameraGpsPromise = requestCurrentGps(7000);
@@ -2046,15 +2537,13 @@
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       $('cameraOverlayState').hidden = true;
       $('cameraErrorBox').textContent =
-        'Ushbu qurilma yoki brauzerda jonli kamera API mavjud emas. Ilovani Telegram ilovasi yoki zamonaviy HTTPS brauzerda oching.';
+        'Ushbu qurilmada jonli kamera API mavjud emas. Ilovani Telegram ilovasi yoki HTTPS brauzerda oching.';
       $('cameraErrorBox').hidden = false;
       $('cameraRetryBtn').hidden = false;
       return;
     }
 
     try {
-      // Android Telegram WebView'da tez ochilishi uchun yengil parametrlar;
-      // GPS so'rovi kamera ochilgandan KEYIN boshlanadi (ruxsat oynalari to'qnashmasligi uchun).
       let stream = null;
       const attempts = [
         { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
@@ -2067,7 +2556,7 @@
           stream = await withTimeout(
             navigator.mediaDevices.getUserMedia(constraints),
             10000,
-            'Kamera javob bermadi (vaqt tugadi). Telefon sozlamalarida Telegram ilovasiga Kamera ruxsati berilganini tekshiring va "Qayta urinish" ni bosing.'
+            'Kamera javob bermadi (vaqt tugadi). Telefon sozlamalarida Telegram ilovasiga Kamera ruxsati berilganini tekshiring.'
           );
           break;
         } catch (err) {
@@ -2084,7 +2573,6 @@
       }
       if (!stream) throw lastErr || new Error('Kamerani ochib bo\'lmadi.');
 
-      // Modal foydalanuvchi tomonidan yopilgan bo'lsa, oqimni darhol to'xtatish
       if ($('cameraCaptureModal').hidden) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -2101,11 +2589,8 @@
 
       try {
         await withTimeout(video.play(), 4000, 'Video oqimini boshlab bo\'lmadi.');
-      } catch (_) {
-        // Ba'zi WebView'larda autoplay allaqachon boshlangan bo'ladi
-      }
+      } catch (_) {}
 
-      // Kadr o'lchami tayyor bo'lishini tez kutish
       if (!video.videoWidth || !video.videoHeight) {
         await new Promise((resolve) => {
           const done = () => resolve();
@@ -2124,18 +2609,17 @@
       $('cameraLivePill').hidden = false;
       $('cameraCaptureBtn').disabled = false;
 
-      // Kamera muvaffaqiyatli ochilgandan keyingina GPS'ni fonda boshlash
       state.cameraGpsPromise = requestCurrentGps(7000);
     } catch (err) {
       stopCameraStream();
       $('cameraOverlayState').hidden = true;
       let msg = 'Kamerani ochib bo\'lmadi. Qayta urinib ko\'ring.';
       if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
-        msg = 'Kameraga ruxsat berilmadi. Telegram yoki telefon sozlamalaridan kameraga ruxsat bering va "Qayta urinish" tugmasini bosing.';
+        msg = 'Kameraga ruxsat berilmadi. Telefon sozlamalaridan Telegram uchun kameraga ruxsat bering.';
       } else if (err && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
-        msg = 'Qurilmada kamera topilmadi. Davomat uchun jonli kamera talab etiladi.';
+        msg = 'Qurilmada kamera topilmadi.';
       } else if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
-        msg = 'Kamera boshqa ilova tomonidan band qilingan. Boshqa ilovani yopib qayta urinib ko\'ring.';
+        msg = 'Kamera boshqa ilova tomonidan band qilingan.';
       } else if (err && err.message) {
         msg = err.message;
       }
@@ -2168,12 +2652,7 @@
 
       const dist =
         gps.lat !== null && gps.lng !== null
-          ? calculateDistanceMeters(
-              gps.lat,
-              gps.lng,
-              state.settings.office_lat,
-              state.settings.office_lng
-            )
+          ? calculateDistanceMeters(gps.lat, gps.lng, state.settings.office_lat, state.settings.office_lng)
           : null;
 
       state.pendingSelfie = {
@@ -2187,7 +2666,6 @@
         gpsError: gps.error || '',
       };
 
-      // "Qayta olish" bosilsa ruxsat qayta so'ralmasligi uchun oqimni saqlab, oynani yashiramiz
       $('cameraCaptureModal').hidden = true;
       openSelfieSubmitModal();
     } catch (err) {
@@ -2206,9 +2684,9 @@
     $('selfiePreviewImg').src = p.dataUrl;
     $('selfieNoteInput').value = '';
 
-    const nowMin = parseMinutes(state.serverTime) ?? 0;
-    const startMin = parseMinutes(state.settings.work_start) ?? 525;
-    const endMin = parseMinutes(state.settings.work_end) ?? 1110;
+    const nowMin = P.parseMinutes(state.serverTime) ?? 0;
+    const startMin = P.parseMinutes(state.settings.work_start) ?? 540;
+    const endMin = P.parseMinutes(state.settings.work_end) ?? 1080;
 
     let timeBadge = '';
     let isLateOrEarly = false;
@@ -2230,17 +2708,17 @@
         early > 0
           ? `<span class="badge badge-amber tabular">Server: ${escapeHtml(state.serverTime)} (-${early} daq erta)</span>`
           : lateOut > 0
-          ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (+${lateOut} daq kech ketdi)</span>`
+          ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (+${lateOut} daq kech)</span>`
           : `<span class="badge badge-green tabular">Server: ${escapeHtml(state.serverTime)} (Vaqtida)</span>`;
     }
 
-    const sizeBadge = `<span class="badge badge-neutral tabular">Siqildi: ${p.sizeKb} KB</span>`;
+    const sizeBadge = `<span class="badge badge-neutral tabular">${p.sizeKb} KB</span>`;
     let gpsBadge = '';
     if (p.distanceMeters !== null) {
       const outside = p.distanceMeters > (Number(state.settings.geofence_radius_m) || 100);
       gpsBadge = outside
         ? `<span class="badge badge-red tabular">Ishxonadan ${p.distanceMeters} m uzoqda</span>`
-        : `<span class="badge badge-green tabular">GPS: ${p.distanceMeters} m (Radius ichida)</span>`;
+        : `<span class="badge badge-green tabular">GPS: ${p.distanceMeters} m</span>`;
     } else {
       gpsBadge = `<span class="badge ${state.settings.require_gps ? 'badge-red' : 'badge-amber'}">${escapeHtml(p.gpsError || 'GPS olinmadi')}</span>`;
     }
@@ -2251,9 +2729,6 @@
       : 'Izoh (ixtiyoriy)';
 
     openModal('selfieSubmitModal');
-    if (isLateOrEarly) {
-      setTimeout(() => $('selfieNoteInput').focus(), 80);
-    }
   }
 
   async function confirmSelfieSubmission() {
@@ -2267,7 +2742,7 @@
 
     const btn = $('confirmSelfieSubmitBtn');
     btn.disabled = true;
-    btn.textContent = 'Yuklanmoqda...';
+    btn.textContent = 'Yuborilmoqda...';
 
     try {
       const selfieUrl = await state.adapter.uploadSelfie(p.blob, state.serverDate, p.dataUrl);
@@ -2283,7 +2758,7 @@
       closeModal('selfieSubmitModal');
       await refreshWorkspaceData();
       showToast(
-        p.action === 'check_in' ? 'Kelish muvaffaqiyatli qayd etildi!' : 'Ketish muvaffaqiyatli qayd etildi!',
+        p.action === 'check_in' ? 'Kelish muvaffaqiyatli qayd etildi!' : 'Ketish va smena hisob-kitobi saqlandi!',
         'success'
       );
     } catch (err) {
@@ -2295,58 +2770,76 @@
   }
 
   // ==========================================================================
-  // 8. ADMIN: KUNLIK NAZORAT, SELFI TEKSHIRISH, JAMOAVIY BELGILASH
+  // 9. ADMIN ISHCHI MAYDONI (Kunlik, Oylik Payroll, Xodimlar HR, Jurnal, Sozlamalar)
   // ==========================================================================
 
   function getActiveApprovedTeam() {
-    return state.users.filter((u) => u.is_active && u.is_approved);
+    return state.users.filter((u) => u.is_approved && u.is_active && u.employment_status !== 'inactive');
   }
 
   function populateEmployeeSelects() {
-    const team = getActiveApprovedTeam();
-    const filterSelectors = ['reportUserSelect', 'logUserSelect'];
-    for (const id of filterSelectors) {
+    const approved = state.users.filter((u) => u.is_approved);
+    const filterSelects = ['reportUserSelect', 'logUserSelect'];
+    for (const id of filterSelects) {
       const sel = $(id);
+      if (!sel) continue;
       const prev = sel.value || 'all';
       sel.innerHTML =
         '<option value="all">Barcha xodimlar</option>' +
-        team.map((u) => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.full_name)}</option>`).join('');
+        approved
+          .map(
+            (u) =>
+              `<option value="${escapeHtml(u.id)}">${escapeHtml(u.full_name)}${
+                u.employment_status === 'inactive' || !u.is_active ? ' (Arxiv)' : ''
+              }</option>`
+          )
+          .join('');
       if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
     }
 
-    const editSel = $('editLogUserSelect');
-    const prevEdit = editSel.value;
-    editSel.innerHTML = team
-      .map((u) => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.full_name)}</option>`)
-      .join('');
-    if (prevEdit && [...editSel.options].some((o) => o.value === prevEdit)) {
-      editSel.value = prevEdit;
+    const formSelects = ['editLogUserSelect', 'exitUserSelect', 'rewardUserSelect', 'adjUserSelect'];
+    for (const id of formSelects) {
+      const sel = $(id);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = approved
+        .map(
+          (u) =>
+            `<option value="${escapeHtml(u.id)}">${escapeHtml(u.full_name)} (${escapeHtml(u.position_title || 'Xodim')})</option>`
+        )
+        .join('');
+      if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
     }
   }
 
+  function renderAdminWorkspace() {
+    populateEmployeeSelects();
+    updateAdminNavBadges();
+    renderAdminDaily();
+    renderAdminPayroll();
+    renderAdminTeam();
+    renderAdminJournalSection();
+    renderAdminSettings();
+  }
+
   function updateAdminNavBadges() {
-    const pendingSelfies = state.logs.filter((l) => l.verification_status === 'pending').length;
     const pendingUsers = state.users.filter((u) => !u.is_approved).length;
+    const pendingTeamBadge = $('navTeamPendingBadge');
+    pendingTeamBadge.hidden = pendingUsers === 0;
+    pendingTeamBadge.textContent = String(pendingUsers);
 
-    const dBadge = $('navDailyPendingBadge');
-    dBadge.hidden = pendingSelfies === 0;
-    dBadge.textContent = String(pendingSelfies);
-
-    const tBadge = $('navTeamPendingBadge');
-    tBadge.hidden = pendingUsers === 0;
-    tBadge.textContent = String(pendingUsers);
+    const todayDate = state.dailyDate || state.serverDate;
+    const pendingSelfies = state.logs.filter(
+      (l) => l.work_date === todayDate && l.verification_status === 'pending' && (l.check_in_selfie_url || l.check_out_selfie_url)
+    ).length;
+    const pendingExits = state.shiftExits.filter((e) => e.work_date === todayDate && e.status === 'pending').length;
+    const totalDailyAttn = pendingSelfies + pendingExits;
+    const dailyBadge = $('navDailyPendingBadge');
+    dailyBadge.hidden = totalDailyAttn === 0;
+    dailyBadge.textContent = String(totalDailyAttn);
   }
 
-  function isLogOutsideRadius(log) {
-    const radius = Number(state.settings.geofence_radius_m) || 100;
-    const d1 = log.distance_meters !== null && log.distance_meters !== undefined && Number(log.distance_meters) > radius;
-    const d2 =
-      log.check_out_distance_meters !== null &&
-      log.check_out_distance_meters !== undefined &&
-      Number(log.check_out_distance_meters) > radius;
-    return d1 || d2;
-  }
-
+  // 9A. Kunlik Jonli Nazorat
   function renderAdminDaily() {
     const date = state.dailyDate || state.serverDate;
     $('dailyDateInput').value = date;
@@ -2358,63 +2851,62 @@
       if (l.work_date === date) dayLogsMap.set(l.user_id, l);
     }
 
+    const exitsByAtt = new Map();
+    for (const ex of state.shiftExits) {
+      if (ex.work_date === date) {
+        const arr = exitsByAtt.get(ex.attendance_id) || [];
+        arr.push(ex);
+        exitsByAtt.set(ex.attendance_id, arr);
+      }
+    }
+
     let presentCount = 0;
-    let earlyInCount = 0;
+    let openShiftCount = 0;
+    let longShiftCount = 0;
+    let onExitCount = 0;
     let lateCount = 0;
-    let lateOutCount = 0;
-    let dailyExtraMin = 0;
-    let leaveOrOffCount = 0;
-    let absentOrUnmarked = 0;
     let pendingSelfieCount = 0;
-    let outsideCount = 0;
 
     const rows = team.map((user) => {
       const log = dayLogsMap.get(user.id) || null;
-      if (!log) {
-        absentOrUnmarked++;
-      } else {
-        if (log.status === 'Ishda') {
-          presentCount++;
-          const earlyIn = getLogEarlyArrivalMinutes(log);
-          const lateOut = getLogLateDepartureMinutes(log);
-          if (earlyIn > 0) earlyInCount++;
-          if (log.late_minutes > 0) lateCount++;
-          if (lateOut > 0) lateOutCount++;
-          dailyExtraMin += earlyIn + lateOut;
-        } else if (log.status === 'Ruxsatli' || log.status === 'Dam olish') {
-          leaveOrOffCount++;
-        } else {
-          absentOrUnmarked++;
-        }
-        if (log.verification_status === 'pending') pendingSelfieCount++;
-        if (isLogOutsideRadius(log)) outsideCount++;
+      const exits = log ? exitsByAtt.get(log.id) || [] : [];
+      const calc = log ? P.computeShiftBreakdown(log, exits, user, state.settings) : null;
+      const hasOpenExit = exits.some((e) => !e.return_time);
+
+      if (log && log.status === 'Ishda') {
+        presentCount++;
+        if (calc && calc.isOpenShift) openShiftCount++;
+        if (Number(log.late_minutes || 0) > 0) lateCount++;
       }
-      return { user, log };
+      if (calc && calc.flaggedLongShift) longShiftCount++;
+      if (hasOpenExit) onExitCount++;
+      if (log && log.verification_status === 'pending' && (log.check_in_selfie_url || log.check_out_selfie_url)) {
+        pendingSelfieCount++;
+      }
+
+      return { user, log, exits, calc, hasOpenExit };
     });
 
     $('dailyKpiGrid').innerHTML = `
       <div class="kpi-card"><div class="kpi-val">${presentCount}/${team.length}</div><div class="kpi-label">Ishda</div></div>
-      <div class="kpi-card"><div class="kpi-val">${earlyInCount}</div><div class="kpi-label">Erta keldi</div></div>
+      <div class="kpi-card"><div class="kpi-val">${openShiftCount}</div><div class="kpi-label">Ochiq smena</div></div>
+      <div class="kpi-card"><div class="kpi-val">${longShiftCount}</div><div class="kpi-label">14+ soat bayroq</div></div>
+      <div class="kpi-card"><div class="kpi-val">${onExitCount}</div><div class="kpi-label">Chiqishda</div></div>
       <div class="kpi-card"><div class="kpi-val">${lateCount}</div><div class="kpi-label">Kech qoldi</div></div>
-      <div class="kpi-card"><div class="kpi-val">${lateOutCount}</div><div class="kpi-label">Kech ketdi</div></div>
-      <div class="kpi-card"><div class="kpi-val">+${dailyExtraMin} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
-      <div class="kpi-card"><div class="kpi-val">${leaveOrOffCount}</div><div class="kpi-label">Ruxsat / Dam</div></div>
-      <div class="kpi-card"><div class="kpi-val">${absentOrUnmarked}</div><div class="kpi-label">Kelmadi / Yo'q</div></div>
       <div class="kpi-card"><div class="kpi-val">${pendingSelfieCount}</div><div class="kpi-label">Selfi kutmoqda</div></div>
-      <div class="kpi-card"><div class="kpi-val">${outsideCount}</div><div class="kpi-label">Radius tashqari</div></div>
     `;
 
-    const filtered = rows.filter(({ log }) => {
+    const filtered = rows.filter(({ log, calc, hasOpenExit }) => {
       const f = state.dailyFilter;
       if (f === 'all') return true;
       if (f === 'present') return log && log.status === 'Ishda';
-      if (f === 'early_in') return log && log.status === 'Ishda' && getLogEarlyArrivalMinutes(log) > 0;
-      if (f === 'late') return log && log.status === 'Ishda' && log.late_minutes > 0;
-      if (f === 'late_out') return log && log.status === 'Ishda' && getLogLateDepartureMinutes(log) > 0;
-      if (f === 'absent') return !log || log.status === 'Sababsiz kelmadi';
+      if (f === 'open_shift') return calc && calc.isOpenShift;
+      if (f === 'long_shift') return calc && calc.flaggedLongShift;
+      if (f === 'on_exit') return hasOpenExit;
+      if (f === 'late') return log && log.status === 'Ishda' && Number(log.late_minutes || 0) > 0;
       if (f === 'pending') return log && log.verification_status === 'pending';
       if (f === 'outside') return log && isLogOutsideRadius(log);
-      if (f === 'unpaid') return log && log.punishment_status === "O'tamagan";
+      if (f === 'absent') return !log || log.status === 'Sababsiz kelmadi';
       return true;
     });
 
@@ -2425,67 +2917,91 @@
     }
 
     listEl.innerHTML = filtered
-      .map(({ user, log }) => {
+      .map(({ user, log, exits, calc }) => {
         if (!log) {
           return `
             <article class="item-card">
               <div class="item-head">
                 <div>
                   <div class="item-title">${escapeHtml(user.full_name)}</div>
-                  <div class="item-sub">${user.telegram_id ? 'TG ID: ' + escapeHtml(user.telegram_id) : 'Telegram ID bog\'lanmagan'}</div>
+                  <div class="item-sub">${escapeHtml(user.position_title || 'Xodim')} • ${escapeHtml(P.formatUzs(user.hourly_rate_uzs || 0))}/soat</div>
                 </div>
                 <span class="badge badge-neutral">Belgilanmagan</span>
               </div>
               <div class="item-actions">
                 <button type="button" class="btn btn-soft btn-xs" data-quick-status="Ruxsatli" data-user-id="${escapeHtml(user.id)}">Ruxsatli</button>
                 <button type="button" class="btn btn-secondary btn-xs" data-quick-status="Dam olish" data-user-id="${escapeHtml(user.id)}">Dam olish</button>
-                <button type="button" class="btn btn-primary btn-xs" data-edit-daily-user="${escapeHtml(user.id)}">Kiritish</button>
+                <button type="button" class="btn btn-primary btn-xs" data-edit-daily-user="${escapeHtml(user.id)}">Smena kiritish</button>
               </div>
             </article>
           `;
         }
 
-        const lateBadge = renderArrivalTimingBadge(log, true);
-        const earlyBadge = renderDepartureTimingBadge(log, true);
-
-        const penBadge =
-          log.penalty_status && log.penalty_status !== "Yo'q"
-            ? `<span class="badge badge-red">${escapeHtml(log.penalty_status)}${log.penalty_reason ? ': ' + escapeHtml(log.penalty_reason) : ''} (${escapeHtml(log.punishment_status)})</span>`
-            : '';
-
         const hasAnySelfie = Boolean(log.check_in_selfie_url || log.check_out_selfie_url);
+        const exitsHtml = exits.length
+          ? `<div class="exit-list">
+              ${exits
+                .map(
+                  (ex) => `
+                  <div class="exit-chip-row">
+                    <div class="exit-chip-main">
+                      <strong>${escapeHtml(ex.exit_time)} → ${escapeHtml(ex.return_time || '...')}</strong>
+                      <span class="badge ${
+                        ex.status === 'rejected'
+                          ? 'badge-red'
+                          : ex.is_paid && ex.status === 'approved'
+                          ? 'badge-green'
+                          : 'badge-amber'
+                      }">
+                        ${
+                          ex.status === 'rejected'
+                            ? 'Rad etilgan'
+                            : ex.is_paid && ex.status === 'approved'
+                            ? `To'lanadigan (${ex.duration_minutes}d)`
+                            : `To'lanmaydigan (-${ex.duration_minutes}d)`
+                        }
+                      </span>
+                      <span>${escapeHtml(ex.reason || '')}</span>
+                    </div>
+                    <div class="exit-chip-actions">
+                      <button type="button" class="btn btn-soft btn-xs" data-edit-exit="${escapeHtml(ex.id)}">Tahrir</button>
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
 
         return `
           <article class="item-card">
             <div class="item-head">
               <div>
                 <div class="item-title">${escapeHtml(user.full_name)}</div>
-                <div class="item-sub">${user.telegram_id ? 'TG ID: ' + escapeHtml(user.telegram_id) : 'TG bog\'lanmagan'}</div>
+                <div class="item-sub">${escapeHtml(user.position_title || 'Xodim')} • Snapshot: ${escapeHtml(P.formatUzs(calc.hourlyRate))}/soat</div>
               </div>
               ${renderStatusBadgeHtml(log.status)}
             </div>
 
             <div class="badge-row">
-              ${lateBadge}
-              ${earlyBadge}
+              ${calc.isOpenShift ? '<span class="badge badge-blue">Ochiq smena</span>' : ''}
+              ${calc.flaggedLongShift ? '<span class="badge badge-red">14+ soat tekshiruv!</span>' : ''}
+              ${renderArrivalTimingBadge(log, true)}
+              ${renderDepartureTimingBadge(log, true)}
               ${hasAnySelfie || log.verification_status !== 'admin_entry' ? renderVerificationBadgeHtml(log.verification_status) : ''}
               ${renderDistanceBadgeHtml(log.distance_meters, log.lat, log.lng)}
-              ${
-                log.check_out_distance_meters !== null && log.check_out_distance_meters !== undefined
-                  ? renderDistanceBadgeHtml(log.check_out_distance_meters, log.check_out_lat, log.check_out_lng, 'Ketish: ')
-                  : ''
-              }
-              ${penBadge}
             </div>
 
             ${
               log.status === 'Ishda'
-                ? `<div class="time-strip">
-                    <div><div class="time-cell-label">Keldi</div><div class="time-cell-val">${escapeHtml(log.arrival_time || '—:—')}</div></div>
-                    <div><div class="time-cell-label">Ketdi</div><div class="time-cell-val">${escapeHtml(log.departure_time || '—:—')}</div></div>
+                ? `<div class="time-strip cols-3">
+                    <div><div class="time-cell-label">Keldi–Ketdi</div><div class="time-cell-val">${escapeHtml(log.arrival_time || '—')}–${escapeHtml(log.departure_time || '—')}</div></div>
+                    <div><div class="time-cell-label">Sof soat</div><div class="time-cell-val">${calc.isOpenShift ? 'Ochiq' : `${P.formatHoursDecimal(calc.netWorkedMinutes)} s`}</div></div>
+                    <div><div class="time-cell-label">Smena haqi</div><div class="time-cell-val">${calc.isOpenShift ? '—' : escapeHtml(P.formatUzs(calc.totalShiftPayUzs, false))}</div></div>
                   </div>`
                 : ''
             }
+
+            ${exitsHtml}
 
             ${
               hasAnySelfie
@@ -2494,7 +3010,7 @@
                       log.check_in_selfie_url
                         ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(log.id)}" data-selfie-kind="in">
                             <img src="${escapeHtml(log.check_in_selfie_url)}" alt="" class="selfie-thumb-img">
-                            <span>Kelish selfisi</span>
+                            <span>Kelish</span>
                           </button>`
                         : ''
                     }
@@ -2502,7 +3018,7 @@
                       log.check_out_selfie_url
                         ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(log.id)}" data-selfie-kind="out">
                             <img src="${escapeHtml(log.check_out_selfie_url)}" alt="" class="selfie-thumb-img">
-                            <span>Ketish selfisi</span>
+                            <span>Ketish</span>
                           </button>`
                         : ''
                     }
@@ -2511,16 +3027,21 @@
             }
 
             ${log.note ? `<div class="item-note">${escapeHtml(log.note)}</div>` : ''}
-            ${log.extra_note ? `<div class="item-note">Qayd: ${escapeHtml(log.extra_note)}</div>` : ''}
 
             <div class="item-actions">
               ${
                 log.verification_status === 'pending' && hasAnySelfie
-                  ? `<button type="button" class="btn btn-success btn-xs" data-quick-verify="approved" data-log-id="${escapeHtml(log.id)}">Tasdiqlash</button>
-                     <button type="button" class="btn btn-danger-soft btn-xs" data-open-selfie="${escapeHtml(log.id)}" data-selfie-kind="in">Rad etish</button>`
+                  ? `<button type="button" class="btn btn-success btn-xs" data-quick-verify="approved" data-log-id="${escapeHtml(log.id)}">Selfi ✓</button>
+                     <button type="button" class="btn btn-danger-soft btn-xs" data-open-selfie="${escapeHtml(log.id)}" data-selfie-kind="in">Rad</button>`
                   : ''
               }
-              <button type="button" class="btn btn-secondary btn-xs" data-edit-log="${escapeHtml(log.id)}">Tahrirlash / Jarima</button>
+              ${
+                log.status === 'Ishda'
+                  ? `<button type="button" class="btn btn-soft btn-xs" data-add-exit-user="${escapeHtml(user.id)}" data-add-exit-date="${escapeHtml(date)}">+ Chiqish</button>`
+                  : ''
+              }
+              <button type="button" class="btn btn-soft btn-xs" data-open-emp-detail="${escapeHtml(user.id)}">Maosh</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-edit-log="${escapeHtml(log.id)}">Tahrirlash</button>
             </div>
           </article>
         `;
@@ -2528,7 +3049,6 @@
       .join('');
   }
 
-  // Kunlik matnli xulosa (Yopiq Telegram guruh video qaydi uchun)
   function buildDailySummaryText(date) {
     const team = getActiveApprovedTeam();
     const map = new Map();
@@ -2536,15 +3056,12 @@
       if (l.work_date === date) map.set(l.user_id, l);
     }
 
-    const earlyIn = [];
     const onTime = [];
     const late = [];
-    const lateOut = [];
-    const earlyOut = [];
+    const openShifts = [];
     const leave = [];
     const dayOff = [];
     const absent = [];
-    const penalties = [];
 
     for (const u of team) {
       const l = map.get(u.id);
@@ -2553,190 +3070,95 @@
         continue;
       }
       if (l.status === 'Ishda') {
-        const earlyInMin = getLogEarlyArrivalMinutes(l);
-        const lateOutMin = getLogLateDepartureMinutes(l);
-
-        if (l.late_minutes > 0) {
-          late.push(
-            `${u.full_name} (${l.arrival_time}, +${l.late_minutes} daq${l.note ? ' — ' + l.note : ''})`
-          );
-        } else if (earlyInMin > 0) {
-          earlyIn.push(`${u.full_name} (${l.arrival_time}, ${earlyInMin} daq erta)`);
+        if (!l.departure_time) openShifts.push(`${u.full_name} (${l.arrival_time} dan)`);
+        if (Number(l.late_minutes || 0) > 0) {
+          late.push(`${u.full_name} (${l.arrival_time}, +${l.late_minutes} daq)`);
         } else {
-          onTime.push(`${u.full_name}${l.arrival_time ? ' (' + l.arrival_time + ')' : ''}`);
-        }
-
-        if (lateOutMin > 0) {
-          lateOut.push(`${u.full_name} (${l.departure_time}, +${lateOutMin} daq)`);
-        } else if (l.early_minutes > 0) {
-          earlyOut.push(`${u.full_name} (${l.departure_time}, -${l.early_minutes} daq)`);
+          onTime.push(`${u.full_name} (${l.arrival_time || '—'}${l.departure_time ? '–' + l.departure_time : ''})`);
         }
       } else if (l.status === 'Ruxsatli') {
-        leave.push(`${u.full_name}${l.note ? ' (' + l.note + ')' : ''}`);
+        leave.push(u.full_name);
       } else if (l.status === 'Dam olish') {
         dayOff.push(u.full_name);
       } else {
-        absent.push(`${u.full_name}${l.note ? ' (' + l.note + ')' : ''}`);
-      }
-
-      if (l.penalty_status && l.penalty_status !== "Yo'q") {
-        penalties.push(
-          `${u.full_name}: ${l.penalty_status}${l.penalty_reason ? ' (' + l.penalty_reason + ')' : ''} — ${l.punishment_status}`
-        );
+        absent.push(u.full_name);
       }
     }
 
-    const lines = [
-      `📅 Davomat hisoboti — ${formatDateShortUz(date)}`,
-      `⏰ Ish tartibi: ${state.settings.work_start} – ${state.settings.work_end}`,
-      `👥 Jami jamoa: ${team.length} nafar`,
+    return [
+      `📅 Davomat v4 hisoboti — ${formatDateShortUz(date)}`,
+      `🏢 ${state.settings.office_name} (${state.settings.work_start} – ${state.settings.work_end})`,
       '',
-      `🌅 Erta keldi (${earlyIn.length}): ${earlyIn.length ? earlyIn.join(', ') : '—'}`,
-      `✅ Vaqtida keldi (${onTime.length}): ${onTime.length ? onTime.join(', ') : '—'}`,
+      `✅ Vaqtida/erta keldi (${onTime.length}): ${onTime.length ? onTime.join(', ') : '—'}`,
       `⚠️ Kech qoldi (${late.length}): ${late.length ? late.join('; ') : '—'}`,
-      `🌙 Kech ketdi (${lateOut.length}): ${lateOut.length ? lateOut.join(', ') : '—'}`,
-    ];
-
-    if (earlyOut.length) {
-      lines.push(`⏳ Erta ketdi (${earlyOut.length}): ${earlyOut.join(', ')}`);
-    }
-
-    lines.push(
+      `🕒 Ochiq smenalar (${openShifts.length}): ${openShifts.length ? openShifts.join(', ') : '—'}`,
       `🟦 Ruxsatli (${leave.length}): ${leave.length ? leave.join(', ') : '—'}`,
       `🏖 Dam olish (${dayOff.length}): ${dayOff.length ? dayOff.join(', ') : '—'}`,
-      `❌ Kelmadi (${absent.length}): ${absent.length ? absent.join(', ') : '—'}`
-    );
-
-    if (penalties.length) {
-      lines.push('', `⚖️ Jarima va jazo (${penalties.length}):`, ...penalties.map((p) => `• ${p}`));
-    }
-    return lines.join('\n');
+      `❌ Kelmadi (${absent.length}): ${absent.length ? absent.join(', ') : '—'}`,
+    ].join('\n');
   }
 
-  // ==========================================================================
-  // 9. ADMIN: UMUMIY HISOBOT VA TARIX / JURNAL + CSV / JSON EKSPORT
-  // ==========================================================================
-
-  function computeReportStats() {
-    const fromDate = $('reportFromInput').value || null;
-    const toDate = $('reportToInput').value || null;
+  // 9B. Oylik Ish Haqi (Payroll), Period Lock va CSV Eksport
+  function getAdminPayrollData() {
+    const fromDate = $('reportFromInput').value || startOfMonthISO(state.serverDate);
+    const toDate = $('reportToInput').value || endOfMonthISO(state.serverDate);
     const userFilter = $('reportUserSelect').value || 'all';
-    const unpaidOnly = $('reportUnpaidToggle').checked;
-
-    const team = getActiveApprovedTeam().filter((u) => userFilter === 'all' || u.id === userFilter);
-    const statsByUser = new Map();
-
-    for (const u of team) {
-      statsByUser.set(u.id, {
-        user: u,
-        earlyInDays: 0,
-        earlyInMinTotal: 0,
-        onTimeIn: 0,
-        lateDays: 0,
-        lateMinTotal: 0,
-        lateOutDays: 0,
-        lateOutMinTotal: 0,
-        onTimeOut: 0,
-        earlyDays: 0,
-        earlyMinTotal: 0,
-        extraMinTotal: 0,
-        leaveDays: 0,
-        offDays: 0,
-        absentDays: 0,
-        outsideDays: 0,
-        penaltyCount: 0,
-        paidCount: 0,
-        unpaidCount: 0,
-      });
-    }
-
-    for (const l of state.logs) {
-      if (fromDate && l.work_date < fromDate) continue;
-      if (toDate && l.work_date > toDate) continue;
-      const st = statsByUser.get(l.user_id);
-      if (!st) continue;
-
-      if (l.status === 'Ishda') {
-        const earlyInMin = getLogEarlyArrivalMinutes(l);
-        const lateOutMin = getLogLateDepartureMinutes(l);
-
-        if (l.late_minutes > 0) {
-          st.lateDays++;
-          st.lateMinTotal += Number(l.late_minutes || 0);
-        } else if (l.arrival_time) {
-          st.onTimeIn++;
-          if (earlyInMin > 0) {
-            st.earlyInDays++;
-            st.earlyInMinTotal += earlyInMin;
-          }
-        }
-
-        if (l.early_minutes > 0) {
-          st.earlyDays++;
-          st.earlyMinTotal += Number(l.early_minutes || 0);
-        } else if (l.departure_time) {
-          st.onTimeOut++;
-          if (lateOutMin > 0) {
-            st.lateOutDays++;
-            st.lateOutMinTotal += lateOutMin;
-          }
-        }
-
-        st.extraMinTotal = st.earlyInMinTotal + st.lateOutMinTotal;
-      } else if (l.status === 'Ruxsatli') {
-        st.leaveDays++;
-      } else if (l.status === 'Dam olish') {
-        st.offDays++;
-      } else if (l.status === 'Sababsiz kelmadi') {
-        st.absentDays++;
-      }
-
-      if (isLogOutsideRadius(l)) st.outsideDays++;
-      if (l.penalty_status && l.penalty_status !== "Yo'q") st.penaltyCount++;
-      if (l.punishment_status === "O'tadi") st.paidCount++;
-      if (l.punishment_status === "O'tamagan") st.unpaidCount++;
-    }
-
-    let rows = [...statsByUser.values()];
-    if (unpaidOnly) rows = rows.filter((r) => r.unpaidCount > 0);
-    return rows;
+    const company = P.computeCompanyPayroll({
+      users: state.users,
+      logs: state.logs,
+      exits: state.shiftExits,
+      rewards: state.taskRewards,
+      adjustments: state.payrollAdjustments,
+      fromDate,
+      toDate,
+      settings: state.settings,
+      userFilter,
+    });
+    return { fromDate, toDate, userFilter, company };
   }
 
-  function renderAdminReport() {
-    const rows = computeReportStats();
+  function renderAdminPayroll() {
+    const { fromDate, toDate, company } = getAdminPayrollData();
+    const { rows, totals } = company;
 
-    let totalEarlyInMin = 0;
-    let totalLateOutMin = 0;
-    let totalExtraMin = 0;
-    let totalLateMin = 0;
-    let totalEarlyMin = 0;
-    let totalAbsent = 0;
-    let totalPenalties = 0;
-    let totalUnpaid = 0;
-    let totalOutside = 0;
+    // Period Lock bar
+    const periodInfo = getPeriodStatusForRange(fromDate, toDate);
+    const bar = $('periodLockBar');
+    bar.classList.remove('is-locked', 'is-paid');
+    if (periodInfo.status === 'LOCKED') bar.classList.add('is-locked');
+    if (periodInfo.status === 'PAID') bar.classList.add('is-paid');
 
-    for (const r of rows) {
-      totalEarlyInMin += r.earlyInMinTotal;
-      totalLateOutMin += r.lateOutMinTotal;
-      totalExtraMin += r.extraMinTotal;
-      totalLateMin += r.lateMinTotal;
-      totalEarlyMin += r.earlyMinTotal;
-      totalAbsent += r.absentDays;
-      totalPenalties += r.penaltyCount;
-      totalUnpaid += r.unpaidCount;
-      totalOutside += r.outsideDays;
+    $('periodLockTitleText').textContent = `Hisob davri: ${formatMonthKeyUz(periodInfo.periodKey)}`;
+    const pBadge = $('periodLockBadge');
+    pBadge.textContent = periodInfo.status;
+    pBadge.className = `badge ${
+      periodInfo.status === 'PAID' ? 'badge-green' : periodInfo.status === 'LOCKED' ? 'badge-amber' : 'badge-neutral'
+    }`;
+
+    if (periodInfo.status === 'PAID') {
+      $('periodLockDesc').textContent = 'Ushbu oy maoshlari TO\'LANGAN va qulflangan. Kelajakdagi stavka o\'zgarishlari bu davrga ta\'sir qilmaydi.';
+      $('lockPeriodBtn').hidden = true;
+      $('markPaidPeriodBtn').hidden = true;
+      $('unlockPeriodBtn').hidden = false;
+    } else if (periodInfo.status === 'LOCKED') {
+      $('periodLockDesc').textContent = 'Ushbu oy QULFLANGAN — smenalar va mukofotlarni tasodifiy o\'zgartirish bloklangan.';
+      $('lockPeriodBtn').hidden = true;
+      $('markPaidPeriodBtn').hidden = false;
+      $('unlockPeriodBtn').hidden = false;
+    } else {
+      $('periodLockDesc').textContent = 'Davr ochiq — smenalar, vaqtincha chiqishlar, vazifa mukofotlari va jarimalar kiritilishi mumkin.';
+      $('lockPeriodBtn').hidden = false;
+      $('markPaidPeriodBtn').hidden = false;
+      $('unlockPeriodBtn').hidden = true;
     }
 
     $('reportKpiGrid').innerHTML = `
-      <div class="kpi-card"><div class="kpi-val">${totalEarlyInMin} daq</div><div class="kpi-label">Jami erta kelish</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalLateOutMin} daq</div><div class="kpi-label">Jami kech ketish</div></div>
-      <div class="kpi-card"><div class="kpi-val">+${totalExtraMin} daq</div><div class="kpi-label">Qo'shimcha vaqt</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalLateMin} daq</div><div class="kpi-label">Jami kechikish</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalEarlyMin} daq</div><div class="kpi-label">Jami erta ketish</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalAbsent}</div><div class="kpi-label">Sababsiz kun</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalOutside}</div><div class="kpi-label">Radius tashqari</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalPenalties}</div><div class="kpi-label">Jarima / Qarz</div></div>
-      <div class="kpi-card"><div class="kpi-val">${totalUnpaid}</div><div class="kpi-label">O'talmagan jazo</div></div>
+      <div class="kpi-card"><div class="kpi-val">${escapeHtml(P.formatUzs(totals.netPayableUzs, false))}</div><div class="kpi-label">Jami sof maosh (UZS)</div></div>
+      <div class="kpi-card"><div class="kpi-val">${escapeHtml(P.formatUzs(totals.regularPayUzs, false))}</div><div class="kpi-label">Me'yoriy (${escapeHtml(P.formatHoursDecimal(totals.regularMinutes))}s)</div></div>
+      <div class="kpi-card"><div class="kpi-val">${escapeHtml(P.formatUzs(totals.overtimePayUzs, false))}</div><div class="kpi-label">Overtime (${escapeHtml(P.formatHoursDecimal(totals.overtimeMinutes))}s)</div></div>
+      <div class="kpi-card"><div class="kpi-val">${escapeHtml(P.formatUzs(totals.taskRewardsTotalUzs, false))}</div><div class="kpi-label">Vazifa mukofotlari</div></div>
+      <div class="kpi-card"><div class="kpi-val">+${escapeHtml(P.formatUzs(totals.bonusesTotalUzs, false))} / -${escapeHtml(P.formatUzs(totals.penaltiesTotalUzs, false))}</div><div class="kpi-label">Bonus / Jarima</div></div>
+      <div class="kpi-card"><div class="kpi-val">${totals.openShiftsCount} / ${totals.flaggedLongShiftsCount}</div><div class="kpi-label">Ochiq / 14+ smena</div></div>
     `;
 
     const isCard = state.reportView === 'card';
@@ -2744,8 +3166,8 @@
     $('reportTableWrap').hidden = isCard;
 
     if (!rows.length) {
-      $('reportCardsWrap').innerHTML = '<div class="card empty-box">Hisobot uchun ma\'lumot topilmadi.</div>';
-      $('reportTableBody').innerHTML = '<tr><td colspan="19">Ma\'lumot topilmadi</td></tr>';
+      $('reportCardsWrap').innerHTML = '<div class="card empty-box">Tanlangan davr uchun ma\'lumot topilmadi.</div>';
+      $('reportTableBody').innerHTML = '<tr><td colspan="13">Ma\'lumot topilmadi</td></tr>';
       return;
     }
 
@@ -2754,26 +3176,32 @@
         (r) => `
         <article class="item-card">
           <div class="item-head">
-            <div class="item-title">${escapeHtml(r.user.full_name)}</div>
-            ${
-              r.unpaidCount > 0
-                ? `<span class="badge badge-red">O'talmagan: ${r.unpaidCount}</span>`
-                : '<span class="badge badge-green">Qarzdorlik yo\'q</span>'
-            }
+            <div>
+              <div class="item-title">${escapeHtml(r.user.full_name)}</div>
+              <div class="item-sub">${escapeHtml(r.user.position_title || 'Xodim')} • ${escapeHtml(P.formatUzs(r.user.hourly_rate_uzs || 0))}/soat • Me'yor ${escapeHtml(r.user.standard_daily_hours || 9)}s</div>
+            </div>
+            <strong class="tabular" style="font-size:15px;">${escapeHtml(P.formatUzs(r.netPayableUzs))}</strong>
           </div>
+
+          <div class="badge-row">
+            ${r.openShiftsCount > 0 ? `<span class="badge badge-blue">${r.openShiftsCount} ochiq smena</span>` : ''}
+            ${r.flaggedLongShiftsCount > 0 ? `<span class="badge badge-red">${r.flaggedLongShiftsCount} ta 14+ soat!</span>` : ''}
+            ${r.user.employment_status === 'inactive' ? '<span class="badge badge-neutral">Arxivlangan</span>' : ''}
+          </div>
+
           <div class="stat-mini-grid">
-            <div class="stat-mini"><span class="stat-mini-lbl">Erta keldi</span><span class="stat-mini-val">${r.earlyInDays} (${r.earlyInMinTotal} daq)</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Vaqtida keldi</span><span class="stat-mini-val">${r.onTimeIn}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Kech qoldi</span><span class="stat-mini-val">${r.lateDays} (${r.lateMinTotal} daq)</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Kech ketdi</span><span class="stat-mini-val">${r.lateOutDays} (${r.lateOutMinTotal} daq)</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Vaqtida ketdi</span><span class="stat-mini-val">${r.onTimeOut}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Erta ketdi</span><span class="stat-mini-val">${r.earlyDays} (${r.earlyMinTotal} daq)</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Qo'shimcha vaqt</span><span class="stat-mini-val">+${r.extraMinTotal} daq</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Ruxsat / Dam</span><span class="stat-mini-val">${r.leaveDays} / ${r.offDays}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Sababsiz</span><span class="stat-mini-val">${r.absentDays}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Radius tashqari</span><span class="stat-mini-val">${r.outsideDays}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">Jarima/Qarz</span><span class="stat-mini-val">${r.penaltyCount}</span></div>
-            <div class="stat-mini"><span class="stat-mini-lbl">O'taldi / Qoldi</span><span class="stat-mini-val">${r.paidCount} / ${r.unpaidCount}</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Me'yoriy (${escapeHtml(r.regularHours)}s)</span><span class="stat-mini-val">${escapeHtml(P.formatUzs(r.regularPayUzs, false))}</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Overtime (${escapeHtml(r.overtimeHours)}s)</span><span class="stat-mini-val">${escapeHtml(P.formatUzs(r.overtimePayUzs, false))}</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Chiqish (-daq)</span><span class="stat-mini-val">-${r.unpaidExitMinutes}d / +${r.paidExitMinutes}d</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Vazifa mukofoti</span><span class="stat-mini-val">+${escapeHtml(P.formatUzs(r.taskRewardsTotalUzs, false))}</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Bonuslar</span><span class="stat-mini-val">+${escapeHtml(P.formatUzs(r.bonusesTotalUzs, false))}</span></div>
+            <div class="stat-mini"><span class="stat-mini-lbl">Jarimalar</span><span class="stat-mini-val">-${escapeHtml(P.formatUzs(r.penaltiesTotalUzs, false))}</span></div>
+          </div>
+
+          <div class="item-actions">
+            <button type="button" class="btn btn-soft btn-xs" data-add-reward-user="${escapeHtml(r.user.id)}">+ Vazifa</button>
+            <button type="button" class="btn btn-soft btn-xs" data-add-adj-user="${escapeHtml(r.user.id)}">+ Bonus/Jarima</button>
+            <button type="button" class="btn btn-primary btn-xs" data-open-emp-detail="${escapeHtml(r.user.id)}">Batafsil varaqasi</button>
           </div>
         </article>
       `
@@ -2785,87 +3213,147 @@
         (r) => `
         <tr>
           <td><strong>${escapeHtml(r.user.full_name)}</strong></td>
-          <td>${r.earlyInDays}</td>
-          <td>${r.earlyInMinTotal}</td>
-          <td>${r.onTimeIn}</td>
-          <td>${r.lateDays}</td>
-          <td>${r.lateMinTotal}</td>
-          <td>${r.lateOutDays}</td>
-          <td>${r.lateOutMinTotal}</td>
-          <td>${r.onTimeOut}</td>
-          <td>${r.earlyDays}</td>
-          <td>${r.earlyMinTotal}</td>
-          <td>${r.extraMinTotal}</td>
-          <td>${r.leaveDays}</td>
-          <td>${r.offDays}</td>
-          <td>${r.absentDays}</td>
-          <td>${r.outsideDays}</td>
-          <td>${r.penaltyCount}</td>
-          <td>${r.paidCount}</td>
-          <td>${r.unpaidCount}</td>
+          <td>${escapeHtml(r.user.position_title || 'Xodim')}</td>
+          <td>${escapeHtml(P.formatUzs(r.user.hourly_rate_uzs || 0, false))}</td>
+          <td>${escapeHtml(r.regularHours)}</td>
+          <td>${escapeHtml(P.formatUzs(r.regularPayUzs, false))}</td>
+          <td>${escapeHtml(r.overtimeHours)}</td>
+          <td>${escapeHtml(P.formatUzs(r.overtimePayUzs, false))}</td>
+          <td>-${r.unpaidExitMinutes}</td>
+          <td>${escapeHtml(P.formatUzs(r.taskRewardsTotalUzs, false))}</td>
+          <td>${escapeHtml(P.formatUzs(r.bonusesTotalUzs, false))}</td>
+          <td>${escapeHtml(P.formatUzs(r.penaltiesTotalUzs, false))}</td>
+          <td><strong>${escapeHtml(P.formatUzs(r.netPayableUzs, false))}</strong></td>
+          <td><button type="button" class="btn btn-soft btn-xs" data-open-emp-detail="${escapeHtml(r.user.id)}">Ochish</button></td>
         </tr>
       `
       )
       .join('');
   }
 
-  function exportReportCsv() {
-    const rows = computeReportStats();
-    const headers = [
-      'Xodim',
-      'Telegram ID',
-      'Erta keldi (kun)',
-      'Jami erta kelish (daq)',
-      'Vaqtida keldi (kun)',
-      'Kech qoldi (kun)',
-      'Jami kechikish (daq)',
-      'Kech ketdi (kun)',
-      'Jami kech ketish (daq)',
-      'Vaqtida ketdi (kun)',
-      'Erta ketdi (kun)',
-      'Jami erta ketish (daq)',
-      "Qo'shimcha vaqt (daq)",
-      'Ruxsatli (kun)',
-      'Dam olish (kun)',
-      'Sababsiz kelmadi (kun)',
-      'Radiusdan tashqari (kun)',
-      'Jarima/Qarz soni',
-      "Jazoni o'tagan",
-      "Jazoni o'tamagan",
-    ];
-    const lines = [headers.map(toCsvCell).join(',')];
-    for (const r of rows) {
-      lines.push(
-        [
-          r.user.full_name,
-          r.user.telegram_id || '',
-          r.earlyInDays,
-          r.earlyInMinTotal,
-          r.onTimeIn,
-          r.lateDays,
-          r.lateMinTotal,
-          r.lateOutDays,
-          r.lateOutMinTotal,
-          r.onTimeOut,
-          r.earlyDays,
-          r.earlyMinTotal,
-          r.extraMinTotal,
-          r.leaveDays,
-          r.offDays,
-          r.absentDays,
-          r.outsideDays,
-          r.penaltyCount,
-          r.paidCount,
-          r.unpaidCount,
-        ]
-          .map(toCsvCell)
-          .join(',')
-      );
+  function exportPayrollCsv() {
+    const { fromDate, toDate, company } = getAdminPayrollData();
+    const csv = P.buildPayrollCsv(company, fromDate, toDate);
+    downloadFile(`davomat-payroll_${fromDate}_${toDate}.csv`, csv, 'text/csv;charset=utf-8');
+    showToast('Oylik Payroll CSV (UTF-8 BOM) yuklab olindi!', 'success');
+  }
+
+  // 9C. Xodimlar va HR Katalog
+  function renderAdminTeam() {
+    const pending = state.users.filter((u) => !u.is_approved);
+    const approved = state.users.filter((u) => u.is_approved);
+    const unbound = approved.filter((u) => !u.telegram_id && u.is_active && u.employment_status !== 'inactive');
+
+    $('pendingRequestsCard').hidden = pending.length === 0;
+    $('pendingRequestsBadge').textContent = String(pending.length);
+
+    if (pending.length) {
+      const mergeOpts = unbound
+        .map((u) => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.full_name)} (${escapeHtml(u.position_title || 'Xodim')})</option>`)
+        .join('');
+
+      $('pendingRequestsList').innerHTML = pending
+        .map(
+          (p) => `
+          <article class="item-card">
+            <div class="item-head">
+              <div>
+                <div class="item-title">${escapeHtml(p.full_name)}</div>
+                <div class="item-sub tabular">TG ID: ${escapeHtml(p.telegram_id || '—')}${p.telegram_username ? ' • @' + escapeHtml(p.telegram_username) : ''}</div>
+              </div>
+              <span class="badge badge-amber">So'rov</span>
+            </div>
+            ${
+              unbound.length
+                ? `<div class="input-action-row mt-sm">
+                    <select class="form-select" data-merge-select="${escapeHtml(p.id)}">${mergeOpts}</select>
+                    <button type="button" class="btn btn-primary btn-sm" data-resolve-pending="${escapeHtml(p.id)}" data-resolve-action="merge_into">Biriktirish</button>
+                  </div>`
+                : ''
+            }
+            <div class="item-actions">
+              <button type="button" class="btn btn-danger-soft btn-xs" data-resolve-pending="${escapeHtml(p.id)}" data-resolve-action="reject">Rad etish</button>
+              <button type="button" class="btn btn-success btn-xs" data-resolve-pending="${escapeHtml(p.id)}" data-resolve-action="approve_new">Yangi xodim sifatida</button>
+            </div>
+          </article>
+        `
+        )
+        .join('');
     }
-    const from = $('reportFromInput').value || 'boshi';
-    const to = $('reportToInput').value || state.serverDate;
-    downloadFile(`davomat-hisobot_${from}_${to}.csv`, '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8');
-    showToast('Hisobot CSV yuklab olindi', 'success');
+
+    const q = ($('teamSearchInput').value || '').trim().toLowerCase();
+    const filter = state.teamFilter;
+
+    const filtered = approved.filter((u) => {
+      const isActive = u.is_active && u.employment_status !== 'inactive';
+      if (filter === 'active' && !isActive) return false;
+      if (filter === 'inactive' && isActive) return false;
+      if (filter === 'unlinked' && (u.telegram_id || !isActive)) return false;
+      if (q) {
+        const hay = `${u.full_name} ${u.position_title || ''} ${u.phone || ''} ${u.telegram_username || ''} ${u.telegram_id || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const wrap = $('teamMembersList');
+    if (!filtered.length) {
+      wrap.innerHTML = '<div class="empty-box">Mos xodimlar topilmadi.</div>';
+      return;
+    }
+
+    wrap.innerHTML = filtered
+      .map((u) => {
+        const isActive = u.is_active && u.employment_status !== 'inactive';
+        return `
+          <article class="item-card">
+            <div class="item-head">
+              <div>
+                <div class="item-title">${escapeHtml(u.full_name)}</div>
+                <div class="item-sub">${escapeHtml(u.position_title || 'Xodim')}${u.phone ? ' • ' + escapeHtml(u.phone) : ''}</div>
+              </div>
+              <div style="display:flex; gap:5px; align-items:center;">
+                ${u.role === 'admin' ? '<span class="badge badge-blue">Admin</span>' : ''}
+                <span class="badge ${isActive ? 'badge-green' : 'badge-neutral'}">${isActive ? 'Faol' : 'Arxiv'}</span>
+              </div>
+            </div>
+
+            <div class="badge-row">
+              <span class="badge badge-neutral tabular">${escapeHtml(P.formatUzs(u.hourly_rate_uzs || 0))}/soat</span>
+              <span class="badge badge-neutral tabular">Me'yor: ${escapeHtml(u.standard_daily_hours || 9)}s • OT ${escapeHtml(u.overtime_multiplier || 1)}x</span>
+              ${
+                u.telegram_id
+                  ? `<span class="badge badge-green tabular">TG: ${escapeHtml(u.telegram_id)}</span>`
+                  : '<span class="badge badge-amber">TG ulanmagan</span>'
+              }
+              ${u.invite_code ? `<span class="badge badge-blue tabular">Kod: ${escapeHtml(u.invite_code)}</span>` : ''}
+            </div>
+
+            <div class="item-actions">
+              <button type="button" class="btn btn-soft btn-xs" data-gen-invite="${escapeHtml(u.id)}">6-xonali kod</button>
+              <button type="button" class="btn btn-soft btn-xs" data-open-emp-detail="${escapeHtml(u.id)}">Oylik & HR</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-edit-user="${escapeHtml(u.id)}">HR tahrirlash</button>
+            </div>
+          </article>
+        `;
+      })
+      .join('');
+  }
+
+  // 9D. Jurnal: Smenalar, Mukofot/Jarimalar va Audit Tarixi
+  function renderAdminJournalSection() {
+    const tab = state.journalTab;
+    $('journalShiftsControls').hidden = tab !== 'shifts';
+    $('journalExtrasControls').hidden = tab !== 'extras';
+    $('journalAuditControls').hidden = tab !== 'audit';
+
+    $('logListWrap').hidden = tab !== 'shifts';
+    $('extrasListWrap').hidden = tab !== 'extras';
+    $('auditListWrap').hidden = tab !== 'audit';
+
+    if (tab === 'shifts') renderAdminShiftsJournal();
+    else if (tab === 'extras') renderAdminExtrasJournal();
+    else renderAdminAuditJournal();
   }
 
   function getFilteredJournalLogs() {
@@ -2873,11 +3361,7 @@
     const toDate = $('logToInput').value || null;
     const userFilter = $('logUserSelect').value || 'all';
     const statusFilter = $('logStatusSelect').value || 'all';
-    const verifyFilter = $('logVerifySelect').value || 'all';
-    const query = $('logSearchInput').value.trim().toLowerCase();
-    const unpaidOnly = $('logUnpaidToggle').checked;
-    const outsideOnly = $('logOutsideToggle').checked;
-
+    const query = ($('logSearchInput').value || '').trim().toLowerCase();
     const userMap = new Map(state.users.map((u) => [u.id, u]));
 
     return state.logs
@@ -2885,13 +3369,16 @@
         if (fromDate && l.work_date < fromDate) return false;
         if (toDate && l.work_date > toDate) return false;
         if (userFilter !== 'all' && l.user_id !== userFilter) return false;
-        if (statusFilter !== 'all' && l.status !== statusFilter) return false;
-        if (verifyFilter !== 'all' && l.verification_status !== verifyFilter) return false;
-        if (unpaidOnly && l.punishment_status !== "O'tamagan") return false;
-        if (outsideOnly && !isLogOutsideRadius(l)) return false;
+        if (statusFilter === 'open_shift') {
+          if (!(l.status === 'Ishda' && l.arrival_time && !l.departure_time)) return false;
+        } else if (statusFilter === 'long_shift') {
+          if (!l.flagged_long_shift) return false;
+        } else if (statusFilter !== 'all' && l.status !== statusFilter) {
+          return false;
+        }
         if (query) {
           const u = userMap.get(l.user_id);
-          const hay = `${u ? u.full_name : ''} ${l.note || ''} ${l.penalty_reason || ''} ${l.extra_note || ''}`.toLowerCase();
+          const hay = `${u ? u.full_name : ''} ${l.note || ''} ${l.extra_note || ''}`.toLowerCase();
           if (!hay.includes(query)) return false;
         }
         return true;
@@ -2899,76 +3386,52 @@
       .sort((a, b) => (a.work_date < b.work_date ? 1 : a.work_date > b.work_date ? -1 : 0));
   }
 
-  function renderAdminJournal() {
+  function renderAdminShiftsJournal() {
     const logs = getFilteredJournalLogs();
     const userMap = new Map(state.users.map((u) => [u.id, u]));
-    $('logCountText').textContent = `${logs.length} ta yozuv`;
+    $('logCountText').textContent = `${logs.length} ta smena`;
 
     const wrap = $('logListWrap');
     if (!logs.length) {
-      wrap.innerHTML = '<div class="card empty-box">Yozuvlar topilmadi.</div>';
+      wrap.innerHTML = '<div class="card empty-box">Smena yozuvlari topilmadi.</div>';
       return;
     }
 
     wrap.innerHTML = logs
       .map((l) => {
         const u = userMap.get(l.user_id);
-        const name = u ? u.full_name : 'Noma\'lum xodim';
-        const hasAnySelfie = Boolean(l.check_in_selfie_url || l.check_out_selfie_url);
+        const exits = state.shiftExits.filter((e) => e.attendance_id === l.id);
+        const calc = P.computeShiftBreakdown(l, exits, u, state.settings);
 
         return `
           <article class="item-card">
             <div class="item-head">
               <div>
-                <div class="item-title">${escapeHtml(name)}</div>
-                <div class="item-sub tabular">${escapeHtml(formatDateShortUz(l.work_date))} • ${escapeHtml(formatDateHumanUz(l.work_date))}</div>
+                <div class="item-title">${escapeHtml(u ? u.full_name : 'Noma\'lum')}</div>
+                <div class="item-sub tabular">${escapeHtml(formatDateShortUz(l.work_date))} • Stavka: ${escapeHtml(P.formatUzs(calc.hourlyRate))}/soat</div>
               </div>
-              ${renderStatusBadgeHtml(l.status)}
+              <strong>${calc.isOpenShift ? 'Ochiq' : escapeHtml(P.formatUzs(calc.totalShiftPayUzs))}</strong>
             </div>
             <div class="badge-row">
+              ${renderStatusBadgeHtml(l.status)}
+              ${calc.isOpenShift ? '<span class="badge badge-blue">Ochiq smena</span>' : ''}
+              ${calc.flaggedLongShift ? '<span class="badge badge-red">14+ soat!</span>' : ''}
               ${renderArrivalTimingBadge(l, false)}
               ${renderDepartureTimingBadge(l, false)}
-              ${renderVerificationBadgeHtml(l.verification_status)}
-              ${renderDistanceBadgeHtml(l.distance_meters, l.lat, l.lng)}
-              ${
-                l.penalty_status && l.penalty_status !== "Yo'q"
-                  ? `<span class="badge badge-red">${escapeHtml(l.penalty_status)}${l.penalty_reason ? ': ' + escapeHtml(l.penalty_reason) : ''} (${escapeHtml(l.punishment_status)})</span>`
-                  : ''
-              }
+              ${exits.length ? `<span class="badge badge-neutral">${exits.length} ta chiqish (-${calc.unpaidExitMinutes}d)</span>` : ''}
             </div>
             ${
               l.status === 'Ishda'
-                ? `<div class="time-strip">
-                    <div><div class="time-cell-label">Keldi</div><div class="time-cell-val">${escapeHtml(l.arrival_time || '—:—')}</div></div>
-                    <div><div class="time-cell-label">Ketdi</div><div class="time-cell-val">${escapeHtml(l.departure_time || '—:—')}</div></div>
-                  </div>`
-                : ''
-            }
-            ${
-              hasAnySelfie
-                ? `<div class="media-row">
-                    ${
-                      l.check_in_selfie_url
-                        ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(l.id)}" data-selfie-kind="in">
-                            <img src="${escapeHtml(l.check_in_selfie_url)}" alt="" class="selfie-thumb-img">
-                            <span>Kelish</span>
-                          </button>`
-                        : ''
-                    }
-                    ${
-                      l.check_out_selfie_url
-                        ? `<button type="button" class="selfie-thumb-btn" data-open-selfie="${escapeHtml(l.id)}" data-selfie-kind="out">
-                            <img src="${escapeHtml(l.check_out_selfie_url)}" alt="" class="selfie-thumb-img">
-                            <span>Ketish</span>
-                          </button>`
-                        : ''
-                    }
+                ? `<div class="time-strip cols-3">
+                    <div><div class="time-cell-label">Keldi–Ketdi</div><div class="time-cell-val">${escapeHtml(l.arrival_time || '—')}–${escapeHtml(l.departure_time || '—')}</div></div>
+                    <div><div class="time-cell-label">Me'yor / OT</div><div class="time-cell-val">${P.formatHoursDecimal(calc.regularMinutes)}s / ${P.formatHoursDecimal(calc.overtimeMinutes)}s</div></div>
+                    <div><div class="time-cell-label">OT tasdiq</div><div class="time-cell-val">${calc.overtimeApproved ? 'Ha' : 'Yo\'q'}</div></div>
                   </div>`
                 : ''
             }
             ${l.note ? `<div class="item-note">${escapeHtml(l.note)}</div>` : ''}
-            ${l.extra_note ? `<div class="item-note">Qayd: ${escapeHtml(l.extra_note)}</div>` : ''}
             <div class="item-actions">
+              <button type="button" class="btn btn-soft btn-xs" data-add-exit-user="${escapeHtml(l.user_id)}" data-add-exit-date="${escapeHtml(l.work_date)}">+ Chiqish</button>
               <button type="button" class="btn btn-secondary btn-xs" data-edit-log="${escapeHtml(l.id)}">Tahrirlash</button>
             </div>
           </article>
@@ -2983,180 +3446,174 @@
     const headers = [
       'Sana',
       'Xodim',
-      'Telegram ID',
       'Holat',
       'Keldi',
-      'Kelish holati',
-      'Erta kelish (daq)',
-      'Kechikish (daq)',
       'Ketdi',
-      'Ketish holati',
-      'Erta ketish (daq)',
-      'Kech ketish (daq)',
-      "Qo'shimcha vaqt (daq)",
-      'GPS masofa (m)',
-      'Latitude',
-      'Longitude',
-      'Selfi holati',
+      'Ochiq smena',
+      '14+ soat bayroq',
+      'To\'lanmaydigan chiqish (daq)',
+      'To\'lanadigan ruxsat (daq)',
+      'Sof ish (soat)',
+      'Me\'yoriy (soat)',
+      'Overtime (soat)',
+      'Stavka snapshot (UZS)',
+      'Smena maoshi (UZS)',
       'Izoh',
-      'Jarima holati',
-      'Jarima sababi/miqdori',
-      "Jazoni o'tagani",
-      "Qo'shimcha qayd",
     ];
-    const lines = [headers.map(toCsvCell).join(',')];
+    const lines = [headers.map(P.toCsvCell).join(',')];
     for (const l of logs) {
       const u = userMap.get(l.user_id);
-      const earlyInMin = getLogEarlyArrivalMinutes(l);
-      const lateOutMin = getLogLateDepartureMinutes(l);
+      const exits = state.shiftExits.filter((e) => e.attendance_id === l.id);
+      const calc = P.computeShiftBreakdown(l, exits, u, state.settings);
       lines.push(
         [
           l.work_date,
           u ? u.full_name : '',
-          u && u.telegram_id ? u.telegram_id : '',
           l.status,
           l.arrival_time,
-          l.arrival_status,
-          earlyInMin,
-          l.late_minutes,
           l.departure_time,
-          l.departure_status,
-          l.early_minutes,
-          lateOutMin,
-          earlyInMin + lateOutMin,
-          l.distance_meters ?? '',
-          l.lat ?? '',
-          l.lng ?? '',
-          l.verification_status,
-          l.note,
-          l.penalty_status,
-          l.penalty_reason,
-          l.punishment_status,
-          l.extra_note,
+          calc.isOpenShift ? 'Ha' : 'Yo\'q',
+          calc.flaggedLongShift ? 'Ha' : 'Yo\'q',
+          calc.unpaidExitMinutes,
+          calc.paidExitMinutes,
+          P.formatHoursDecimal(calc.netWorkedMinutes),
+          P.formatHoursDecimal(calc.regularMinutes),
+          P.formatHoursDecimal(calc.overtimeMinutes),
+          calc.hourlyRate,
+          calc.totalShiftPayUzs,
+          l.note || '',
         ]
-          .map(toCsvCell)
+          .map(P.toCsvCell)
           .join(',')
       );
     }
-    downloadFile(`davomat-jurnal_${state.serverDate}.csv`, '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8');
-    showToast('Jurnal CSV yuklab olindi', 'success');
+    downloadFile(`davomat-smenalar_${state.serverDate}.csv`, '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+    showToast('Smenalar CSV (UTF-8 BOM) yuklab olindi!', 'success');
   }
 
-  // ==========================================================================
-  // 10. ADMIN: JAMOA, TELEGRAM ID BOG'LASH, 6-XONALI KOD VA SOZLAMALAR
-  // ==========================================================================
+  function renderAdminExtrasJournal() {
+    const userMap = new Map(state.users.map((u) => [u.id, u]));
+    const items = [
+      ...state.taskRewards.map((r) => ({
+        kind: 'reward',
+        id: r.id,
+        user_id: r.user_id,
+        work_date: r.work_date,
+        title: r.task_title,
+        amount_uzs: r.amount_uzs,
+        note: r.note,
+      })),
+      ...state.payrollAdjustments.map((a) => ({
+        kind: a.kind,
+        id: a.id,
+        user_id: a.user_id,
+        work_date: a.work_date,
+        title: a.title,
+        amount_uzs: a.amount_uzs,
+        note: a.note,
+      })),
+    ].sort((a, b) => (a.work_date < b.work_date ? 1 : -1));
 
-  function renderAdminTeamAndSettings() {
-    const pending = state.users.filter((u) => !u.is_approved);
-    const approved = state.users.filter((u) => u.is_approved);
-    const unboundEmployees = approved.filter((u) => !u.telegram_id && u.is_active);
-
-    // 1) Tasdiqlash kutayotgan Telegram ID so'rovlari
-    $('pendingRequestsCard').hidden = pending.length === 0;
-    $('pendingRequestsBadge').textContent = String(pending.length);
-
-    if (pending.length) {
-      $('pendingRequestsList').innerHTML = pending
-        .map((p) => {
-          const selectOpts = unboundEmployees
-            .map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.full_name)} ga biriktirish</option>`)
-            .join('');
-          return `
-            <article class="item-card">
-              <div class="item-head">
-                <div>
-                  <div class="item-title">${escapeHtml(p.full_name)}</div>
-                  <div class="item-sub tabular">Telegram ID: <strong>${escapeHtml(p.telegram_id || '—')}</strong>${p.telegram_username ? ' • @' + escapeHtml(p.telegram_username) : ''}</div>
-                </div>
-                <span class="badge badge-amber">Kutilmoqda</span>
-              </div>
-              ${
-                unboundEmployees.length
-                  ? `<div class="input-with-btn mt-sm">
-                      <select class="form-select" id="mergeSelect_${escapeHtml(p.id)}">
-                        ${selectOpts}
-                      </select>
-                      <button type="button" class="btn btn-primary btn-sm" data-merge-pending="${escapeHtml(p.id)}">Biriktirish</button>
-                    </div>`
-                  : ''
-              }
-              <div class="item-actions">
-                <button type="button" class="btn btn-danger-soft btn-xs" data-reject-pending="${escapeHtml(p.id)}">Rad etish</button>
-                <button type="button" class="btn btn-soft btn-xs" data-approve-new-pending="${escapeHtml(p.id)}">Yangi xodim qilish</button>
-              </div>
-            </article>
-          `;
-        })
-        .join('');
+    const wrap = $('extrasListWrap');
+    if (!items.length) {
+      wrap.innerHTML = '<div class="card empty-box">Vazifa mukofotlari, bonuslar yoki jarimalar kiritilmagan.</div>';
+      return;
     }
 
-    // 2) Jamoa ro'yxati
-    $('teamCountBadge').textContent = `${approved.length} nafar`;
-    $('teamListWrap').innerHTML = approved
-      .map((u) => {
-        const tgBadge = u.telegram_id
-          ? `<span class="badge badge-green tabular">TG ID: ${escapeHtml(u.telegram_id)}</span>`
-          : '<span class="badge badge-amber">TG ID bog\'lanmagan</span>';
-        const roleBadge =
-          u.role === 'admin'
-            ? '<span class="badge badge-blue">Admin</span>'
-            : '<span class="badge badge-neutral">Xodim</span>';
-        const pinBadge = u.has_pin ? '<span class="badge badge-neutral">PIN bor</span>' : '';
-        const activeBadge = !u.is_active ? '<span class="badge badge-red">Nofaol</span>' : '';
-        const inviteBadge = u.invite_code
-          ? `<span class="badge badge-blue tabular">Kod: ${escapeHtml(u.invite_code)}</span>`
-          : '';
+    wrap.innerHTML = items
+      .map((it) => {
+        const u = userMap.get(it.user_id);
+        const badge =
+          it.kind === 'reward'
+            ? '<span class="badge badge-blue">Vazifa mukofoti</span>'
+            : it.kind === 'bonus'
+            ? '<span class="badge badge-green">Bonus</span>'
+            : '<span class="badge badge-red">Jarima</span>';
+        const sign = it.kind === 'penalty' ? '-' : '+';
+        const editAttr = it.kind === 'reward' ? `data-edit-reward="${escapeHtml(it.id)}"` : `data-edit-adj="${escapeHtml(it.id)}"`;
 
         return `
           <article class="item-card">
             <div class="item-head">
               <div>
-                <div class="item-title">${escapeHtml(u.full_name)}</div>
-                <div class="item-sub">${u.telegram_username ? '@' + escapeHtml(u.telegram_username.replace(/^@/, '')) : 'Username kiritilmagan'}</div>
+                <div class="item-title">${escapeHtml(u ? u.full_name : 'Xodim')} — ${escapeHtml(it.title)}</div>
+                <div class="item-sub tabular">${escapeHtml(formatDateShortUz(it.work_date))}${it.note ? ' • ' + escapeHtml(it.note) : ''}</div>
               </div>
-              ${roleBadge}
+              <strong class="tabular">${sign}${escapeHtml(P.formatUzs(it.amount_uzs))}</strong>
             </div>
-            <div class="badge-row">
-              ${tgBadge}
-              ${pinBadge}
-              ${inviteBadge}
-              ${activeBadge}
-            </div>
-            <div class="item-actions">
-              <button type="button" class="btn btn-soft btn-xs" data-gen-invite="${escapeHtml(u.id)}">6-xonali kod</button>
-              <button type="button" class="btn btn-secondary btn-xs" data-edit-user="${escapeHtml(u.id)}">Tahrirlash</button>
+            <div class="flex-between mt-xs">
+              ${badge}
+              <button type="button" class="btn btn-secondary btn-xs" ${editAttr}>Tahrirlash</button>
             </div>
           </article>
         `;
       })
       .join('');
+  }
 
-    // 3) Telegram Auth Security Form
-    const hmacBadge = $('hmacStatusBadge');
-    if (state.botTokenConfigured) {
-      hmacBadge.textContent = 'HMAC-SHA256 Faol';
-      hmacBadge.className = 'badge badge-green';
-      $('botTokenInput').placeholder = 'Token saqlangan (yangilash uchun yangisini yozing)';
-      $('clearBotTokenBtn').hidden = false;
-    } else {
-      hmacBadge.textContent = 'Bot Token yo\'q';
-      hmacBadge.className = 'badge badge-amber';
-      $('botTokenInput').placeholder = '@BotFather tokeni: 123456:ABC...';
-      $('clearBotTokenBtn').hidden = true;
+  function renderAdminAuditJournal() {
+    const q = ($('auditSearchInput').value || '').trim().toLowerCase();
+    const userMap = new Map(state.users.map((u) => [u.id, u]));
+
+    const list = (state.auditLogs || []).filter((a) => {
+      if (!q) return true;
+      const targetName = a.target_user_id && userMap.get(a.target_user_id) ? userMap.get(a.target_user_id).full_name : '';
+      const hay = `${a.actor_name || ''} ${targetName} ${a.target_table || ''} ${a.action || ''} ${a.reason || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    const wrap = $('auditListWrap');
+    if (!list.length) {
+      wrap.innerHTML = '<div class="card empty-box">Audit yozuvlari topilmadi.</div>';
+      return;
     }
+
+    wrap.innerHTML = list
+      .map((a) => {
+        const targetUser = a.target_user_id ? userMap.get(a.target_user_id) : null;
+        return `
+          <div class="audit-card">
+            <div class="audit-top">
+              <span class="audit-actor">
+                ${escapeHtml(a.actor_name || 'Admin')}
+                <span class="badge badge-blue badge-xs">${escapeHtml(a.action)}</span>
+                <span class="badge badge-neutral badge-xs">${escapeHtml(a.target_table)}</span>
+              </span>
+              <span class="audit-time">${escapeHtml(formatAuditTimestamp(a.created_at))}</span>
+            </div>
+            <div class="audit-reason">
+              ${targetUser ? `<strong>${escapeHtml(targetUser.full_name)}:</strong> ` : ''}${escapeHtml(a.reason || '—')}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  // 9E. Admin Sozlamalar
+  function renderAdminSettings() {
+    $('defaultRateInput').value = state.settings.default_hourly_rate_uzs ?? 25000;
+    $('defaultHoursInput').value = state.settings.default_daily_hours ?? 9;
+    $('defaultOtMultInput').value = state.settings.default_overtime_multiplier ?? 1.0;
+
+    const botBadge = $('botTokenStatusBadge');
+    botBadge.textContent = state.botTokenConfigured ? 'HMAC-SHA256 Faol' : 'Token kiritilmagan';
+    botBadge.className = `badge ${state.botTokenConfigured ? 'badge-green' : 'badge-amber'}`;
+
+    const adminIds = Array.isArray(state.settings.admin_telegram_ids) ? state.settings.admin_telegram_ids : [];
+    $('adminIdsInput').value = adminIds.join(', ');
     $('autoApproveToggle').checked = Boolean(state.settings.auto_approve_users);
 
-    // 4) Geofencing Form
-    $('officeNameInput').value = state.settings.office_name || 'Asosiy ishxona';
-    $('officeLatInput').value = state.settings.office_lat;
-    $('officeLngInput').value = state.settings.office_lng;
-    $('officeRadiusInput').value = state.settings.geofence_radius_m || 100;
+    $('officeNameInput').value = state.settings.office_name || '';
+    $('officeLatInput').value = state.settings.office_lat ?? 41.311081;
+    $('officeLngInput').value = state.settings.office_lng ?? 69.240562;
+    $('officeRadiusInput').value = state.settings.geofence_radius_m ?? 100;
     $('requireGpsToggle').checked = Boolean(state.settings.require_gps);
-    $('previewOfficeMapLink').href = googleMapsUrl(state.settings.office_lat, state.settings.office_lng);
+    $('openOfficeMapLink').href = googleMapsUrl(state.settings.office_lat, state.settings.office_lng);
   }
 
   // ==========================================================================
-  // 11. MODALLAR (Selfi tekshiruvi, Log tahrirlash, Batch, Xodim, Kod, Profil)
+  // 10. MODALLAR VA TAHRIRLASH OYNALARI
   // ==========================================================================
 
   function openModal(id) {
@@ -3167,6 +3624,9 @@
   function closeModal(id) {
     if (id === 'cameraCaptureModal' || id === 'selfieSubmitModal') {
       stopCameraStream();
+    }
+    if (id === 'empDetailModal') {
+      state.inspectingEmployeeId = null;
     }
     const el = $(id);
     if (el) el.hidden = true;
@@ -3202,59 +3662,70 @@
       b.classList.toggle('is-active', b.dataset.inspectKind === state.inspectKind);
     });
 
-    $('selfieInspectTitle').textContent = `${u ? u.full_name : 'Xodim'} — ${formatDateShortUz(log.work_date)}`;
-    $('inspectSelfieImg').src = isOut
-      ? log.check_out_selfie_url || log.check_in_selfie_url
-      : log.check_in_selfie_url || log.check_out_selfie_url;
+    $('selfieInspectTitle').textContent = `${u ? u.full_name : 'Xodim'} — ${isOut ? 'Ketish' : 'Kelish'} selfisi`;
+    $('inspectSelfieImg').src = isOut ? log.check_out_selfie_url : log.check_in_selfie_url;
 
+    const time = isOut ? log.departure_time : log.arrival_time;
     const dist = isOut ? log.check_out_distance_meters : log.distance_meters;
     const lat = isOut ? log.check_out_lat : log.lat;
     const lng = isOut ? log.check_out_lng : log.lng;
-    const timeVal = isOut ? log.departure_time : log.arrival_time;
 
     $('inspectMetaContent').innerHTML = `
       <div class="badge-row">
-        <span class="badge badge-neutral tabular">${isOut ? 'Ketish' : 'Kelish'}: ${escapeHtml(timeVal || '—:—')}</span>
+        <span class="badge badge-neutral tabular">${escapeHtml(formatDateShortUz(log.work_date))} • ${escapeHtml(time || '—')}</span>
         ${renderVerificationBadgeHtml(log.verification_status)}
         ${renderDistanceBadgeHtml(dist, lat, lng)}
       </div>
-      ${log.note ? `<div class="item-note mt-xs">${escapeHtml(log.note)}</div>` : ''}
     `;
   }
 
-  function openLogEditModal( { logId = null, userId = null, workDate = null } = {} ) {
+  function openLogEditModal(logId = null, presetUserId = null, presetDate = null) {
     populateEmployeeSelects();
-    const existing =
-      (logId && state.logs.find((l) => l.id === logId)) ||
-      (userId && workDate && state.logs.find((l) => l.user_id === userId && l.work_date === workDate)) ||
-      null;
+    const log = logId ? state.logs.find((l) => l.id === logId) : null;
+    state.editingLogId = log ? log.id : null;
 
-    state.editingLogId = existing ? existing.id : null;
-    $('logEditTitle').textContent = existing ? 'Davomat qaydini tahrirlash' : 'Davomat qaydini kiritish';
-    $('deleteLogBtn').hidden = !existing;
+    const uid = log ? log.user_id : presetUserId || ($('editLogUserSelect').options[0] && $('editLogUserSelect').options[0].value);
+    const emp = state.users.find((u) => u.id === uid);
+    const date = log ? log.work_date : presetDate || state.dailyDate || state.serverDate;
 
-    $('editLogUserSelect').value = existing ? existing.user_id : userId || (getActiveApprovedTeam()[0]?.id || '');
-    $('editLogDateInput').value = existing ? existing.work_date : workDate || state.dailyDate || state.serverDate;
-    $('editLogStatusSelect').value = existing ? existing.status : 'Ishda';
-    $('editArrivalInput').value = existing ? existing.arrival_time || '' : state.settings.work_start;
-    $('editDepartureInput').value = existing ? existing.departure_time || '' : '';
-    $('editLogNoteInput').value = existing ? existing.note || '' : '';
-    $('editPenaltyStatusSelect').value = existing ? existing.penalty_status || "Yo'q" : "Yo'q";
-    $('editPunishStatusSelect').value = existing ? existing.punishment_status || 'Talab etilmaydi' : 'Talab etilmaydi';
-    $('editPenaltyReasonInput').value = existing ? existing.penalty_reason || '' : '';
-    $('editExtraNoteInput').value = existing ? existing.extra_note || '' : '';
+    $('logEditTitle').textContent = log ? 'Smena qaydini tahrirlash' : 'Smena qaydini kiritish';
+    if (uid) $('editLogUserSelect').value = uid;
+    $('editLogDateInput').value = date;
+    $('editLogStatusSelect').value = log ? log.status : 'Ishda';
+    $('editArrivalInput').value = log ? log.arrival_time : state.settings.work_start;
+    $('editDepartureInput').value = log ? log.departure_time : state.settings.work_end;
+
+    $('editHourlySnapInput').value = log
+      ? log.hourly_rate_snapshot
+      : emp
+      ? emp.hourly_rate_uzs
+      : state.settings.default_hourly_rate_uzs;
+    $('editStdHoursSnapInput').value = log
+      ? log.standard_hours_snapshot
+      : emp
+      ? emp.standard_daily_hours
+      : state.settings.default_daily_hours;
+    $('editOtMultSnapInput').value = log
+      ? log.overtime_multiplier_snapshot
+      : emp
+      ? emp.overtime_multiplier
+      : state.settings.default_overtime_multiplier;
+    $('editOtApprovedToggle').checked = log ? Boolean(log.overtime_approved) : true;
+
+    $('editLogNoteInput').value = log ? log.note || '' : '';
+    $('editLogAuditReasonInput').value = '';
+    $('deleteLogBtn').hidden = !log;
 
     updateLogEditCalcHints();
     openModal('logEditModal');
   }
 
   function updateLogEditCalcHints() {
-    const status = $('editLogStatusSelect').value;
-    const isWork = status === 'Ishda';
+    const isWork = $('editLogStatusSelect').value === 'Ishda';
     $('editLogTimesSection').hidden = !isWork;
     if (!isWork) return;
 
-    const m = computeAttendanceMetrics(
+    const m = computeTimingMetrics(
       'Ishda',
       $('editArrivalInput').value,
       $('editDepartureInput').value,
@@ -3263,19 +3734,19 @@
     );
     $('editArrivalCalcHint').textContent = m.arrival_time
       ? m.late_minutes > 0
-        ? `Kech qoldi: +${m.late_minutes} daqiqa`
+        ? `Kech qoldi: +${m.late_minutes} daq`
         : m.early_arrival_minutes > 0
-        ? `Erta keldi: ${m.early_arrival_minutes} daqiqa`
-        : 'Vaqtida keldi (0 daq)'
+        ? `Erta keldi: ${m.early_arrival_minutes} daq`
+        : 'Vaqtida (0 daq)'
       : `Reja: ${state.settings.work_start}`;
 
     $('editDepartureCalcHint').textContent = m.departure_time
       ? m.early_minutes > 0
-        ? `Erta ketdi: -${m.early_minutes} daqiqa`
+        ? `Erta ketdi: -${m.early_minutes} daq`
         : m.late_departure_minutes > 0
-        ? `Kech ketdi: +${m.late_departure_minutes} daqiqa`
-        : 'Vaqtida ketdi (0 daq)'
-      : `Reja: ${state.settings.work_end}`;
+        ? `Kech ketdi: +${m.late_departure_minutes} daq`
+        : 'Vaqtida'
+      : 'Bo\'sh qolsa ochiq smena hisoblanadi';
   }
 
   function openBatchModal() {
@@ -3321,26 +3792,189 @@
     const u = userId ? state.users.find((x) => x.id === userId) : null;
     state.editingUserId = u ? u.id : null;
 
-    $('userEditTitle').textContent = u ? `${u.full_name} — Tahrirlash` : 'Yangi xodim qo\'shish';
+    $('userEditTitle').textContent = u ? `${u.full_name} — HR va Maosh kartasi` : 'Yangi xodim qo\'shish';
     $('userFullNameInput').value = u ? u.full_name : '';
+    $('userPositionInput').value = u ? u.position_title || 'Xodim' : 'Xodim';
+    $('userPhoneInput').value = u ? u.phone || '' : '';
+    $('userHireDateInput').value = u && u.hire_date ? u.hire_date : '';
+    $('userHourlyRateInput').value = u ? u.hourly_rate_uzs ?? 25000 : state.settings.default_hourly_rate_uzs ?? 25000;
+    $('userDailyHoursInput').value = u ? u.standard_daily_hours ?? 9 : state.settings.default_daily_hours ?? 9;
+    $('userOtMultInput').value = u ? u.overtime_multiplier ?? 1.0 : state.settings.default_overtime_multiplier ?? 1.0;
+    $('userEmpStatusSelect').value = u && (u.employment_status === 'inactive' || !u.is_active) ? 'inactive' : 'active';
+    $('userPaymentNotesInput').value = u ? u.payment_notes || '' : '';
+    $('userEmergencyInput').value = u ? u.emergency_contact || '' : '';
+    $('userRoleSelect').value = u ? u.role : 'employee';
     $('userTelegramIdInput').value = u && u.telegram_id ? String(u.telegram_id) : '';
     $('userUsernameInput').value = u && u.telegram_username ? u.telegram_username : '';
-    $('userRoleSelect').value = u ? u.role : 'employee';
     $('userNewPinInput').value = '';
     $('userPinStatusHint').textContent =
-      u && u.has_pin
-        ? 'Hozirda PIN o\'rnatilgan. O\'zgartirish uchun yangi PIN yozing.'
-        : 'Hozircha PIN o\'rnatilmagan.';
-    $('userActiveToggle').checked = u ? Boolean(u.is_active) : true;
-    $('deleteUserBtn').hidden = !u || (state.me && u.id === state.me.id);
+      u && u.has_pin ? 'PIN o\'rnatilgan. Yangilash uchun kiriting.' : 'Hozircha veb-PIN o\'rnatilmagan.';
+    $('userHrNotesInput').value = u ? u.hr_notes || '' : '';
+    $('userAuditReasonInput').value = '';
 
+    $('deleteUserBtn').hidden = !u || (state.me && u.id === state.me.id);
     openModal('userEditModal');
+  }
+
+  function openShiftExitModal(exitId = null, presetUserId = null, presetDate = null) {
+    populateEmployeeSelects();
+    const ex = exitId ? state.shiftExits.find((x) => x.id === exitId) : null;
+    state.editingExitId = ex ? ex.id : null;
+
+    $('shiftExitModalTitle').textContent = ex ? 'Vaqtinchalik chiqishni tahrirlash' : 'Vaqtinchalik chiqish qo\'shish';
+    if (ex) $('exitUserSelect').value = ex.user_id;
+    else if (presetUserId) $('exitUserSelect').value = presetUserId;
+
+    $('exitDateInput').value = ex ? ex.work_date : presetDate || state.dailyDate || state.serverDate;
+    $('exitStartTimeInput').value = ex ? ex.exit_time : '13:00';
+    $('exitReturnTimeInput').value = ex ? ex.return_time || '' : '14:00';
+    $('exitReasonInput').value = ex ? ex.reason || '' : '';
+    $('exitStatusSelect').value = ex ? ex.status || 'approved' : 'approved';
+    $('exitIsPaidToggle').checked = ex ? Boolean(ex.is_paid) : false;
+    $('deleteShiftExitBtn').hidden = !ex;
+
+    openModal('shiftExitModal');
+  }
+
+  function openTaskRewardModal(rewardId = null, presetUserId = null, presetDate = null) {
+    populateEmployeeSelects();
+    const r = rewardId ? state.taskRewards.find((x) => x.id === rewardId) : null;
+    state.editingRewardId = r ? r.id : null;
+
+    $('taskRewardModalTitle').textContent = r ? 'Vazifa mukofotini tahrirlash' : 'Qo\'shimcha vazifa mukofoti';
+    if (r) $('rewardUserSelect').value = r.user_id;
+    else if (presetUserId) $('rewardUserSelect').value = presetUserId;
+
+    $('rewardDateInput').value = r ? r.work_date : presetDate || state.dailyDate || state.serverDate;
+    $('rewardTitleInput').value = r ? r.task_title : '';
+    $('rewardAmountInput').value = r ? r.amount_uzs : '';
+    $('rewardNoteInput').value = r ? r.note || '' : '';
+    $('deleteTaskRewardBtn').hidden = !r;
+
+    openModal('taskRewardModal');
+  }
+
+  function openAdjustmentModal(adjId = null, presetUserId = null, presetKind = 'penalty', presetDate = null) {
+    populateEmployeeSelects();
+    const a = adjId ? state.payrollAdjustments.find((x) => x.id === adjId) : null;
+    state.editingAdjustmentId = a ? a.id : null;
+
+    $('adjustmentModalTitle').textContent = a ? 'Bonus / Jarimani tahrirlash' : 'Bonus yoki Jarima qo\'shish';
+    if (a) $('adjUserSelect').value = a.user_id;
+    else if (presetUserId) $('adjUserSelect').value = presetUserId;
+
+    $('adjDateInput').value = a ? a.work_date : presetDate || state.dailyDate || state.serverDate;
+    $('adjKindSelect').value = a ? a.kind : presetKind;
+    $('adjAmountInput').value = a ? a.amount_uzs : '';
+    $('adjTitleInput').value = a ? a.title : '';
+    $('adjNoteInput').value = a ? a.note || '' : '';
+    $('deleteAdjustmentBtn').hidden = !a;
+
+    openModal('adjustmentModal');
+  }
+
+  function openEmpDetailModal(userId) {
+    state.inspectingEmployeeId = userId;
+    renderEmpDetailModalContent(userId);
+    openModal('empDetailModal');
+  }
+
+  function renderEmpDetailModalContent(userId) {
+    const u = state.users.find((x) => x.id === userId);
+    if (!u) return;
+
+    const fromDate = $('reportFromInput').value || startOfMonthISO(state.serverDate);
+    const toDate = $('reportToInput').value || endOfMonthISO(state.serverDate);
+    const periodInfo = getPeriodStatusForRange(fromDate, toDate);
+    const isLocked = periodInfo.status !== 'OPEN';
+
+    $('empDetailModalTitle').textContent = `${u.full_name} — Oylik va HR varaqasi`;
+
+    const summary = P.computeEmployeePayroll({
+      user: u,
+      logs: state.logs,
+      exits: state.shiftExits,
+      rewards: state.taskRewards,
+      adjustments: state.payrollAdjustments,
+      fromDate,
+      toDate,
+      settings: state.settings,
+    });
+
+    const { heroHtml, ledgerHtml } = buildPayrollLedgerHtml(summary, { isAdmin: true, isLocked });
+
+    const shiftsRowsHtml = summary.dailyRows.length
+      ? summary.dailyRows
+          .map(({ log, exits, calc }) => {
+            const exSummary = exits.length
+              ? exits
+                  .map(
+                    (e) =>
+                      `${e.exit_time}–${e.return_time || '...'} (${e.is_paid && e.status === 'approved' ? 'ruxsat' : `-${e.duration_minutes}d`})`
+                  )
+                  .join(', ')
+              : '—';
+            return `
+              <tr>
+                <td>${escapeHtml(formatDateShortUz(log.work_date))}</td>
+                <td>${escapeHtml(log.arrival_time || '—')}–${escapeHtml(log.departure_time || '—')}</td>
+                <td>${escapeHtml(exSummary)}</td>
+                <td>${calc.isOpenShift ? 'Ochiq' : `${P.formatHoursDecimal(calc.regularMinutes)}s + ${P.formatHoursDecimal(calc.overtimeMinutes)}s`}</td>
+                <td><strong>${calc.isOpenShift ? '—' : escapeHtml(P.formatUzs(calc.totalShiftPayUzs, false))}</strong></td>
+                <td>${!isLocked ? `<button type="button" class="text-btn" data-edit-log="${escapeHtml(log.id)}">✎</button>` : ''}</td>
+              </tr>
+            `;
+          })
+          .join('')
+      : '<tr><td colspan="6">Ushbu davrda smenalar kiritilmagan</td></tr>';
+
+    $('empDetailModalBody').innerHTML = `
+      <div class="flex-between mb-sm">
+        <span class="badge badge-neutral tabular">${escapeHtml(formatDateShortUz(fromDate))} — ${escapeHtml(formatDateShortUz(toDate))}</span>
+        ${renderPeriodBadgeHtml(periodInfo.status)}
+      </div>
+
+      ${heroHtml}
+
+      ${
+        !isLocked
+          ? `<div class="toolbar-wrap mb-sm" style="margin-top:0; padding-top:0; border-top:none;">
+              <button type="button" class="btn btn-soft btn-xs" data-add-reward-user="${escapeHtml(u.id)}">+ Vazifa mukofoti</button>
+              <button type="button" class="btn btn-soft btn-xs" data-add-adj-user="${escapeHtml(u.id)}" data-add-adj-kind="bonus">+ Bonus</button>
+              <button type="button" class="btn btn-soft btn-xs" data-add-adj-user="${escapeHtml(u.id)}" data-add-adj-kind="penalty">+ Jarima</button>
+              <button type="button" class="btn btn-soft btn-xs" data-add-exit-user="${escapeHtml(u.id)}">+ Vaqtincha chiqish</button>
+            </div>`
+          : ''
+      }
+
+      ${ledgerHtml}
+
+      <h4 class="section-title mt-md mb-xs">Kunlik smenalar (${summary.dailyRows.length})</h4>
+      <div class="table-scroll mb-md">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Sana</th>
+              <th>Vaqt</th>
+              <th>Chiqishlar</th>
+              <th>Me'yor + OT</th>
+              <th>UZS</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>${shiftsRowsHtml}</tbody>
+        </table>
+      </div>
+
+      <h4 class="section-title mb-xs">HR ma'lumotlari</h4>
+      <div class="hr-grid">${buildHrGridHtml(u, true)}</div>
+    `;
   }
 
   function openProfileModal() {
     if (!state.me) return;
     $('myProfileTgId').textContent = state.me.telegram_id ? String(state.me.telegram_id) : 'Bog\'lanmagan';
-    $('myProfileNameRole').textContent = `${state.me.full_name} • ${state.me.role === 'admin' ? 'Administrator' : 'Xodim'}`;
+    $('myProfileNameRole').textContent = `${state.me.full_name} • ${state.me.position_title || 'Xodim'}`;
 
     const needCurrentPin = Boolean(state.me.has_pin && state.authMethod === 'telegram_pin');
     $('currentPinGroup').hidden = !needCurrentPin;
@@ -3348,27 +3982,156 @@
     $('ownNewPinInput').value = '';
     $('ownPinStatusText').textContent = state.me.has_pin
       ? 'Profilingizda veb-kirish PIN-paroli faol. Istalgan vaqt yangilashingiz mumkin.'
-      : 'PIN o\'rnatsangiz, kompyuter yoki telefon brauzeridan Telegram ID + PIN bilan ham kira olasiz.';
+      : 'PIN o\'rnatsangiz, kompyuter brauzeridan Telegram ID + PIN bilan ham kira olasiz.';
 
     openModal('profileModal');
   }
 
   // ==========================================================================
-  // 12. EVENT LISTENERLARNI ULASH
+  // 11. EVENT LISTENERLARNI ULASH
   // ==========================================================================
 
   function bindEventListeners() {
     $('themeToggleBtn').addEventListener('click', toggleTheme);
 
-    // Modal yopish tugmalari va fon bosilishi
-    document.addEventListener('click', (e) => {
+    document.addEventListener('click', async (e) => {
       const closeBtn = e.target.closest('[data-close-modal]');
       if (closeBtn) {
         closeModal(closeBtn.dataset.closeModal);
         return;
       }
       if (e.target.classList.contains('modal-backdrop')) {
-        e.target.hidden = true;
+        closeModal(e.target.id);
+        return;
+      }
+
+      // Delegated action buttons across cards, tables, and inspector
+      const selfieBtn = e.target.closest('[data-open-selfie]');
+      if (selfieBtn) {
+        openSelfieInspectModal(selfieBtn.dataset.openSelfie, selfieBtn.dataset.selfieKind || 'in');
+        return;
+      }
+
+      const quickVerifyBtn = e.target.closest('[data-quick-verify]');
+      if (quickVerifyBtn) {
+        try {
+          await state.adapter.verifySelfie(state.sessionToken, quickVerifyBtn.dataset.logId, quickVerifyBtn.dataset.quickVerify, '');
+          await refreshWorkspaceData();
+          showToast('Selfi tasdiqlandi!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Xatolik', 'error');
+        }
+        return;
+      }
+
+      const quickStatusBtn = e.target.closest('[data-quick-status]');
+      if (quickStatusBtn) {
+        try {
+          await state.adapter.upsertLog(state.sessionToken, {
+            user_id: quickStatusBtn.dataset.userId,
+            work_date: state.dailyDate || state.serverDate,
+            status: quickStatusBtn.dataset.quickStatus,
+          });
+          await refreshWorkspaceData();
+          showToast('Saqlandi!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Xatolik', 'error');
+        }
+        return;
+      }
+
+      const editDailyUserBtn = e.target.closest('[data-edit-daily-user]');
+      if (editDailyUserBtn) {
+        openLogEditModal(null, editDailyUserBtn.dataset.editDailyUser, state.dailyDate || state.serverDate);
+        return;
+      }
+
+      const editLogBtn = e.target.closest('[data-edit-log]');
+      if (editLogBtn) {
+        openLogEditModal(editLogBtn.dataset.editLog);
+        return;
+      }
+
+      const editUserBtn = e.target.closest('[data-edit-user]');
+      if (editUserBtn) {
+        openUserEditModal(editUserBtn.dataset.editUser);
+        return;
+      }
+
+      const empDetailBtn = e.target.closest('[data-open-emp-detail]');
+      if (empDetailBtn) {
+        openEmpDetailModal(empDetailBtn.dataset.openEmpDetail);
+        return;
+      }
+
+      const addExitBtn = e.target.closest('[data-add-exit-user]');
+      if (addExitBtn) {
+        openShiftExitModal(null, addExitBtn.dataset.addExitUser, addExitBtn.dataset.addExitDate || state.dailyDate || state.serverDate);
+        return;
+      }
+
+      const editExitBtn = e.target.closest('[data-edit-exit]');
+      if (editExitBtn) {
+        openShiftExitModal(editExitBtn.dataset.editExit);
+        return;
+      }
+
+      const addRewardBtn = e.target.closest('[data-add-reward-user]');
+      if (addRewardBtn) {
+        openTaskRewardModal(null, addRewardBtn.dataset.addRewardUser, state.dailyDate || state.serverDate);
+        return;
+      }
+
+      const editRewardBtn = e.target.closest('[data-edit-reward]');
+      if (editRewardBtn) {
+        openTaskRewardModal(editRewardBtn.dataset.editReward);
+        return;
+      }
+
+      const addAdjBtn = e.target.closest('[data-add-adj-user]');
+      if (addAdjBtn) {
+        openAdjustmentModal(null, addAdjBtn.dataset.addAdjUser, addAdjBtn.dataset.addAdjKind || 'penalty', state.dailyDate || state.serverDate);
+        return;
+      }
+
+      const editAdjBtn = e.target.closest('[data-edit-adj]');
+      if (editAdjBtn) {
+        openAdjustmentModal(editAdjBtn.dataset.editAdj);
+        return;
+      }
+
+      const inviteBtn = e.target.closest('[data-gen-invite]');
+      if (inviteBtn) {
+        try {
+          const res = await state.adapter.generateInviteCode(state.sessionToken, inviteBtn.dataset.genInvite);
+          const u = res.user || state.users.find((x) => x.id === inviteBtn.dataset.genInvite);
+          state.inviteModalData = { code: res.invite_code, name: u ? u.full_name : 'Xodim' };
+          $('inviteCodeEmployeeLabel').textContent = `${state.inviteModalData.name} uchun 6-xonali bog'lash kodi (48 soat amal qiladi):`;
+          $('inviteCodeDisplay').textContent = `${res.invite_code.slice(0, 3)} ${res.invite_code.slice(3)}`;
+          openModal('inviteCodeModal');
+          await refreshWorkspaceData({ silent: true });
+        } catch (err) {
+          showToast(err.message || 'Kod yaratishda xatolik', 'error');
+        }
+        return;
+      }
+
+      const resolveBtn = e.target.closest('[data-resolve-pending]');
+      if (resolveBtn) {
+        const pendingId = resolveBtn.dataset.resolvePending;
+        const action = resolveBtn.dataset.resolveAction;
+        let targetId = null;
+        if (action === 'merge_into') {
+          const sel = document.querySelector(`[data-merge-select="${pendingId}"]`);
+          targetId = sel ? sel.value : null;
+        }
+        try {
+          await state.adapter.resolvePending(state.sessionToken, pendingId, action, targetId);
+          await refreshWorkspaceData();
+          showToast('So\'rov ko\'rib chiqildi!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Xatolik', 'error');
+        }
       }
     });
 
@@ -3385,9 +4148,29 @@
       copyToClipboard(buildDailySummaryText(state.dailyDate || state.serverDate), 'Kunlik hisobot nusxalandi!');
     });
     $('profileSecurityBtn').addEventListener('click', openProfileModal);
+    $('empOpenPinModalBtn').addEventListener('click', openProfileModal);
+
+    $('saveScheduleBtn').addEventListener('click', async () => {
+      try {
+        await state.adapter.saveSettings(state.sessionToken, {
+          work_start: $('workStartInput').value,
+          work_end: $('workEndInput').value,
+          audit_reason: 'Ish boshlanish/tugash vaqti yangilandi',
+        });
+        await refreshWorkspaceData();
+        showToast('Ish vaqti saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
 
     // Demo banner
     $('exitDemoBtn').addEventListener('click', () => {
+      if (window.location.search.includes('demo=1')) {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('demo');
+        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+      }
       bootApplication();
     });
     $('demoRoleEmployeeBtn').addEventListener('click', async () => {
@@ -3399,26 +4182,23 @@
       await refreshWorkspaceData();
     });
 
-    // Supabase browser connect form
+    // Supabase setup & Auth
     $('browserSupabaseForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const errBox = $('setupConnectError');
       errBox.hidden = true;
-
       const url = normalizeSupabaseUrl($('setupSupabaseUrlInput').value);
       const key = $('setupSupabaseKeyInput').value.trim();
-
-      if (!/^https:\/\/.+\.supabase\.co$/i.test(url) && !/^https?:\/\/.+/i.test(url)) {
-        errBox.textContent = 'Supabase Project URL manzilini to\'g\'ri kiriting (masalan: https://xxxx.supabase.co).';
+      if (!/^https?:\/\/.+/i.test(url)) {
+        errBox.textContent = 'Supabase Project URL manzilini to\'g\'ri kiriting.';
         errBox.hidden = false;
         return;
       }
       if (/^sb_secret_/i.test(key)) {
-        errBox.textContent = 'DIQQAT: sb_secret_ (maxfiy) kalitni brauzerga kiritmang! Publishable (sb_publishable_...) yoki Anon Public (eyJ...) kalitdan foydalaning.';
+        errBox.textContent = 'DIQQAT: sb_secret_ kalitini brauzerga kiritmang! Publishable kalitdan foydalaning.';
         errBox.hidden = false;
         return;
       }
-
       localStorage.setItem(STORAGE_KEYS.CUSTOM_SUPABASE, JSON.stringify({ url, key }));
       await bootApplication();
     });
@@ -3431,7 +4211,6 @@
       bootApplication();
     });
 
-    // Bootstrap First Admin Wizard
     $('bootstrapUserSelect').addEventListener('change', (e) => {
       $('bootstrapCustomNameGroup').hidden = e.target.value !== '__new__';
     });
@@ -3441,7 +4220,6 @@
       const errBox = $('bootstrapErrorBox');
       errBox.hidden = true;
       const btn = $('bootstrapSubmitBtn');
-
       const selVal = $('bootstrapUserSelect').value;
       const userId = selVal && selVal !== '__new__' ? selVal : null;
       const fullName = selVal === '__new__' ? $('bootstrapFullNameInput').value.trim() : '';
@@ -3454,7 +4232,6 @@
         errBox.hidden = false;
         return;
       }
-
       btn.disabled = true;
       btn.textContent = 'Faollashtirilmoqda...';
       try {
@@ -3473,7 +4250,7 @@
           return;
         }
         await finalizeAuthenticatedSession(res, 'bootstrap');
-        showToast('Administrator muvaffaqiyatli faollashtirildi!', 'success');
+        showToast('Administrator faollashtirildi!', 'success');
       } catch (err) {
         errBox.textContent = err.message || 'Server xatosi';
         errBox.hidden = false;
@@ -3483,7 +4260,6 @@
       }
     });
 
-    // Auth Hub Tabs & Forms
     $('authModeTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-auth-tab]');
       if (btn) switchAuthTab(btn.dataset.authTab);
@@ -3509,14 +4285,9 @@
       }
       const btn = $('loginPinSubmitBtn');
       btn.disabled = true;
-      btn.textContent = 'Tekshirilmoqda...';
       try {
         const res = await state.adapter.authTelegramPin(tgId, pin);
         if (!res.ok) {
-          if (res.status === 'pending_approval') {
-            openPendingApprovalScreen({ telegram_id: tgId });
-            return;
-          }
           showAuthLoginError(res.error || 'Kirishda xatolik.');
           return;
         }
@@ -3526,7 +4297,6 @@
         showAuthLoginError(err.message || 'Server bilan bog\'lanib bo\'lmadi.');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Tizimga kirish';
       }
     });
 
@@ -3536,17 +4306,12 @@
       const inviteCode = $('claimCodeInput').value.replace(/\D/g, '');
       const tgId = $('claimTgIdInput').value.trim();
       const pin = $('claimPinInput').value.trim();
-      if (inviteCode.length !== 6) {
-        showAuthLoginError('6 xonali bog\'lash kodini to\'liq kiriting.');
-        return;
-      }
-      if (!/^\d+$/.test(tgId)) {
-        showAuthLoginError('Telegram ID raqamingizni to\'g\'ri kiriting.');
+      if (inviteCode.length !== 6 || !/^\d+$/.test(tgId)) {
+        showAuthLoginError('6-xonali kod va Telegram ID raqamini to\'g\'ri kiriting.');
         return;
       }
       const btn = $('claimCodeSubmitBtn');
       btn.disabled = true;
-      btn.textContent = 'Bog\'lanmoqda...';
       try {
         const res = await state.adapter.claimInviteCode({
           inviteCode,
@@ -3565,7 +4330,6 @@
         showAuthLoginError(err.message || 'Server xatosi.');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Profilni bog\'lash va kirish';
       }
     });
 
@@ -3576,14 +4340,12 @@
       const fullName = $('reqFullNameInput').value.trim();
       const username = $('reqUsernameInput').value.trim();
       const pin = $('reqPinInput').value.trim();
-
       if (!/^\d+$/.test(tgId)) {
         showAuthLoginError('Telegram ID faqat raqamlardan iborat bo\'lishi kerak.');
         return;
       }
       const btn = $('reqAccessSubmitBtn');
       btn.disabled = true;
-      btn.textContent = 'Yuborilmoqda...';
       try {
         const res = await state.adapter.requestAccess({
           telegramId: tgId,
@@ -3596,17 +4358,15 @@
           showAuthLoginError(res.error || 'So\'rov yuborishda xatolik.');
           return;
         }
-        openPendingApprovalScreen(res.telegram_user);
+        openPendingApprovalScreen({ telegram_id: tgId, full_name: fullName, username });
         showToast('So\'rov administratorga yuborildi!', 'success');
       } catch (err) {
         showAuthLoginError(err.message || 'Server xatosi.');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Tasdiqlashga so\'rov yuborish';
       }
     });
 
-    // Pending screen buttons
     $('copyPendingIdBtn').addEventListener('click', () => {
       copyToClipboard($('pendingTgIdValue').textContent, 'Telegram ID nusxalandi!');
     });
@@ -3621,26 +4381,20 @@
       switchAuthTab('pin');
     });
 
-    // Employee Bottom Nav & Selfie
+    // Employee Bottom Nav & Actions
     $('employeeBottomNav').addEventListener('click', (e) => {
       const tab = e.target.closest('[data-emp-tab]');
       if (!tab) return;
       const targetId = tab.dataset.empTab;
-      document.querySelectorAll('#employeeBottomNav .nav-tab').forEach((b) => {
-        b.classList.toggle('is-active', b === tab);
-      });
-      document.querySelectorAll('#employeeWorkspace .tab-panel').forEach((p) => {
-        p.classList.toggle('is-active', p.id === targetId);
-      });
+      document.querySelectorAll('#employeeBottomNav .nav-tab').forEach((b) => b.classList.toggle('is-active', b === tab));
+      document.querySelectorAll('#employeeWorkspace .tab-panel').forEach((p) => p.classList.toggle('is-active', p.id === targetId));
     });
 
     $('empCheckInCard').addEventListener('click', () => {
-      if ($('empCheckInCard').disabled) return;
-      openLiveCameraModal('check_in');
+      if (!$('empCheckInCard').disabled) openLiveCameraModal('check_in');
     });
     $('empCheckOutCard').addEventListener('click', () => {
-      if ($('empCheckOutCard').disabled) return;
-      openLiveCameraModal('check_out');
+      if (!$('empCheckOutCard').disabled) openLiveCameraModal('check_out');
     });
     $('cameraCaptureBtn').addEventListener('click', captureLiveCameraPhoto);
     $('cameraRetryBtn').addEventListener('click', () => {
@@ -3659,16 +4413,66 @@
       }
     });
 
-    $('empRangeChips').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-emp-range]');
-      if (!btn) return;
-      state.empRange = btn.dataset.empRange;
-      document.querySelectorAll('#empRangeChips .chip-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
-      renderEmployeeHistory();
+    // Employee Mid-Shift Exits
+    $('empStartExitBtn').addEventListener('click', async () => {
+      const reason = $('empExitReasonInput').value.trim();
+      if (reason.length < 2) {
+        showToast('Chiqish sababini kiriting', 'error');
+        return;
+      }
+      try {
+        await state.adapter.employeeLogExit(state.sessionToken, { action: 'start_exit', reason });
+        $('empExitReasonInput').value = '';
+        await refreshWorkspaceData();
+        showToast('Vaqtincha chiqish qayd etildi', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
     });
+
+    $('empEndExitBtn').addEventListener('click', async () => {
+      try {
+        await state.adapter.employeeLogExit(state.sessionToken, { action: 'end_exit' });
+        await refreshWorkspaceData();
+        showToast('Qaytganingiz qayd etildi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    // Employee Payroll Period Selector
+    $('empPeriodChips').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-emp-period]');
+      if (!btn) return;
+      const mode = btn.dataset.empPeriod;
+      state.empPeriodMode = mode;
+      document.querySelectorAll('#empPeriodChips .chip-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+      $('empCustomDatesWrap').hidden = mode !== 'custom';
+
+      if (mode === 'current_month') {
+        state.empFromDate = startOfMonthISO(state.serverDate);
+        state.empToDate = endOfMonthISO(state.serverDate);
+      } else if (mode === 'prev_month') {
+        const prev = prevMonthRangeISO(state.serverDate);
+        state.empFromDate = prev.start;
+        state.empToDate = prev.end;
+      }
+      $('empFromDateInput').value = state.empFromDate;
+      $('empToDateInput').value = state.empToDate;
+      await refreshWorkspaceData();
+    });
+
+    ['empFromDateInput', 'empToDateInput'].forEach((id) => {
+      $(id).addEventListener('change', async () => {
+        state.empFromDate = $('empFromDateInput').value;
+        state.empToDate = $('empToDateInput').value;
+        await refreshWorkspaceData();
+      });
+    });
+
     $('empRefreshBtn').addEventListener('click', async () => {
       await refreshWorkspaceData();
-      showToast('Yangilandi', 'success');
+      showToast('Ma\'lumotlar yangilandi', 'success');
     });
 
     // Admin Bottom Nav
@@ -3676,44 +4480,27 @@
       const tab = e.target.closest('[data-admin-tab]');
       if (!tab) return;
       const targetId = tab.dataset.adminTab;
-      document.querySelectorAll('#adminBottomNav .nav-tab').forEach((b) => {
-        b.classList.toggle('is-active', b === tab);
-      });
-      document.querySelectorAll('#adminWorkspace .tab-panel').forEach((p) => {
-        p.classList.toggle('is-active', p.id === targetId);
-      });
-    });
-
-    // Admin Schedule Quick Save
-    $('saveScheduleBtn').addEventListener('click', async () => {
-      const work_start = $('workStartInput').value;
-      const work_end = $('workEndInput').value;
-      try {
-        await state.adapter.saveSettings(state.sessionToken, { work_start, work_end });
-        await refreshWorkspaceData();
-        showToast('Ish vaqti saqlandi', 'success');
-      } catch (err) {
-        showToast(err.message || 'Saqlashda xatolik', 'error');
-      }
+      document.querySelectorAll('#adminBottomNav .nav-tab').forEach((b) => b.classList.toggle('is-active', b === tab));
+      document.querySelectorAll('#adminWorkspace .tab-panel').forEach((p) => p.classList.toggle('is-active', p.id === targetId));
     });
 
     // Admin Daily Controls
-    $('prevDateBtn').addEventListener('click', () => {
+    $('prevDateBtn').addEventListener('click', async () => {
       state.dailyDate = shiftDateISO(state.dailyDate || state.serverDate, -1);
-      renderAdminDaily();
+      await refreshWorkspaceData();
     });
-    $('nextDateBtn').addEventListener('click', () => {
+    $('nextDateBtn').addEventListener('click', async () => {
       state.dailyDate = shiftDateISO(state.dailyDate || state.serverDate, 1);
-      renderAdminDaily();
+      await refreshWorkspaceData();
     });
-    $('todayDateBtn').addEventListener('click', () => {
+    $('todayDateBtn').addEventListener('click', async () => {
       state.dailyDate = state.serverDate;
-      renderAdminDaily();
+      await refreshWorkspaceData();
     });
-    $('dailyDateInput').addEventListener('change', (e) => {
+    $('dailyDateInput').addEventListener('change', async (e) => {
       if (e.target.value) {
         state.dailyDate = e.target.value;
-        renderAdminDaily();
+        await refreshWorkspaceData();
       }
     });
     $('dailyFilterChips').addEventListener('click', (e) => {
@@ -3724,222 +4511,244 @@
       renderAdminDaily();
     });
 
+    $('openBatchModalBtn').addEventListener('click', openBatchModal);
+    $('dailyAddRewardBtn').addEventListener('click', () => openTaskRewardModal(null, null, state.dailyDate || state.serverDate));
+    $('dailyAddAdjBtn').addEventListener('click', () => openAdjustmentModal(null, null, 'penalty', state.dailyDate || state.serverDate));
     $('dailyCopySummaryBtn').addEventListener('click', () => {
-      copyToClipboard(buildDailySummaryText(state.dailyDate || state.serverDate), 'Video hisobot matni nusxalandi!');
+      copyToClipboard(buildDailySummaryText(state.dailyDate || state.serverDate), 'Kunlik hisobot nusxalandi!');
     });
-
-    $('refreshAdminDataBtn').addEventListener('click', async () => {
-      await refreshWorkspaceData();
-      showToast('Ma\'lumotlar yangilandi', 'success');
-    });
-
     $('dailyMarkAbsentBtn').addEventListener('click', async () => {
       const date = state.dailyDate || state.serverDate;
-      const markedIds = new Set(state.logs.filter((l) => l.work_date === date).map((l) => l.user_id));
-      const unmarked = getActiveApprovedTeam().filter((u) => !markedIds.has(u.id));
+      const marked = new Set(state.logs.filter((l) => l.work_date === date).map((l) => l.user_id));
+      const unmarked = getActiveApprovedTeam().filter((u) => !marked.has(u.id));
       if (!unmarked.length) {
         showToast('Barcha xodimlar allaqachon belgilangan', 'info');
         return;
       }
-      const entries = unmarked.map((u) => ({
-        user_id: u.id,
-        work_date: date,
-        status: 'Sababsiz kelmadi',
-        verification_status: 'admin_entry',
-      }));
       try {
-        await state.adapter.batchUpsertLogs(state.sessionToken, entries);
+        await state.adapter.batchUpsertLogs(
+          state.sessionToken,
+          unmarked.map((u) => ({ user_id: u.id, work_date: date, status: 'Sababsiz kelmadi' }))
+        );
         await refreshWorkspaceData();
-        showToast(`${entries.length} nafar xodim "Sababsiz kelmadi" deb belgilandi`, 'success');
+        showToast(`${unmarked.length} xodim "Sababsiz kelmadi" deb belgilandi`, 'success');
       } catch (err) {
         showToast(err.message || 'Xatolik', 'error');
       }
     });
 
-    // Batch Modal
-    $('openBatchModalBtn').addEventListener('click', openBatchModal);
-    $('batchRowsContainer').addEventListener('change', (e) => {
-      if (e.target.matches('[data-batch-status]')) {
-        const row = e.target.closest('.batch-row');
-        const times = row.querySelector('.batch-times');
-        if (times) times.hidden = e.target.value !== 'Ishda';
-      }
+    // Admin Payroll Controls & Period Lock
+    $('reportViewCardBtn').addEventListener('click', () => {
+      state.reportView = 'card';
+      $('reportViewCardBtn').classList.add('is-active');
+      $('reportViewTableBtn').classList.remove('is-active');
+      renderAdminPayroll();
     });
-    $('batchFillAllOnTimeBtn').addEventListener('click', () => {
-      document.querySelectorAll('#batchRowsContainer .batch-row').forEach((row) => {
-        row.querySelector('[data-batch-status]').value = 'Ishda';
-        row.querySelector('.batch-times').hidden = false;
-        row.querySelector('[data-batch-arr]').value = state.settings.work_start;
-        row.querySelector('[data-batch-dep]').value = state.settings.work_end;
-      });
+    $('reportViewTableBtn').addEventListener('click', () => {
+      state.reportView = 'table';
+      $('reportViewTableBtn').classList.add('is-active');
+      $('reportViewCardBtn').classList.remove('is-active');
+      renderAdminPayroll();
     });
-    $('saveBatchBtn').addEventListener('click', async () => {
-      const date = state.dailyDate || state.serverDate;
-      const entries = [];
-      document.querySelectorAll('#batchRowsContainer .batch-row').forEach((row) => {
-        const userId = row.dataset.batchUser;
-        const status = row.querySelector('[data-batch-status]').value;
-        const arr = row.querySelector('[data-batch-arr]').value;
-        const dep = row.querySelector('[data-batch-dep]').value;
-        const existing = state.logs.find((l) => l.user_id === userId && l.work_date === date);
-        entries.push({
-          user_id: userId,
-          work_date: date,
-          status,
-          arrival_time: status === 'Ishda' ? arr : '',
-          departure_time: status === 'Ishda' ? dep : '',
-          verification_status: existing ? existing.verification_status : 'admin_entry',
-          note: existing ? existing.note : '',
-          penalty_status: existing ? existing.penalty_status : "Yo'q",
-          penalty_reason: existing ? existing.penalty_reason : '',
-          punishment_status: existing ? existing.punishment_status : 'Talab etilmaydi',
-          extra_note: existing ? existing.extra_note : '',
-        });
-      });
 
-      const btn = $('saveBatchBtn');
-      btn.disabled = true;
-      btn.textContent = 'Saqlanmoqda...';
-      try {
-        await state.adapter.batchUpsertLogs(state.sessionToken, entries);
-        closeModal('batchModal');
+    $('reportRangeChips').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-report-range]');
+      if (!btn) return;
+      const range = btn.dataset.reportRange;
+      state.reportRange = range;
+      document.querySelectorAll('#reportRangeChips .chip-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+
+      if (range === 'current_month') {
+        $('reportFromInput').value = startOfMonthISO(state.serverDate);
+        $('reportToInput').value = endOfMonthISO(state.serverDate);
+      } else if (range === 'prev_month') {
+        const prev = prevMonthRangeISO(state.serverDate);
+        $('reportFromInput').value = prev.start;
+        $('reportToInput').value = prev.end;
+      } else if (range === 'week') {
+        $('reportFromInput').value = shiftDateISO(state.serverDate, -6);
+        $('reportToInput').value = state.serverDate;
+      }
+      await refreshWorkspaceData();
+    });
+
+    ['reportFromInput', 'reportToInput', 'reportUserSelect'].forEach((id) => {
+      $(id).addEventListener('change', async () => {
         await refreshWorkspaceData();
-        showToast('Jamoaviy davomat saqlandi!', 'success');
+      });
+    });
+
+    const handlePeriodStatusChange = async (targetStatus) => {
+      const { fromDate, toDate, company } = getAdminPayrollData();
+      const key = String(fromDate || state.serverDate).slice(0, 7);
+      try {
+        await state.adapter.setPeriodStatus(
+          state.sessionToken,
+          key,
+          targetStatus,
+          `Admin tomonidan ${targetStatus} holatiga o'tkazildi`,
+          company.totals
+        );
+        await refreshWorkspaceData();
+        showToast(`Hisob davri (${key}) holati: ${targetStatus}`, 'success');
       } catch (err) {
-        showToast(err.message || 'Saqlashda xatolik', 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Barchasini saqlash';
+        showToast(err.message || 'Davr holatini o\'zgartirishda xatolik', 'error');
       }
+    };
+
+    $('lockPeriodBtn').addEventListener('click', () => handlePeriodStatusChange('LOCKED'));
+    $('markPaidPeriodBtn').addEventListener('click', () => handlePeriodStatusChange('PAID'));
+    $('unlockPeriodBtn').addEventListener('click', () => handlePeriodStatusChange('OPEN'));
+
+    $('exportPayrollCsvBtn').addEventListener('click', exportPayrollCsv);
+    $('payrollAddRewardBtn').addEventListener('click', () => openTaskRewardModal(null, null, $('reportToInput').value || state.serverDate));
+    $('payrollAddAdjBtn').addEventListener('click', () => openAdjustmentModal(null, null, 'bonus', $('reportToInput').value || state.serverDate));
+    $('copyReportBtn').addEventListener('click', () => {
+      const { fromDate, toDate, company } = getAdminPayrollData();
+      const lines = [
+        `💰 Oylik maosh hisoboti (${formatDateShortUz(fromDate)} — ${formatDateShortUz(toDate)})`,
+        `Jami to'lanadigan sof fond: ${P.formatUzs(company.totals.netPayableUzs)}`,
+        '',
+        ...company.rows.map(
+          (r) =>
+            `• ${r.user.full_name} (${r.user.position_title || 'Xodim'}): ${P.formatUzs(r.netPayableUzs)} [Me'yor ${r.regularHours}s, OT ${r.overtimeHours}s, Vazifa +${P.formatUzs(r.taskRewardsTotalUzs, false)}, Bonus +${P.formatUzs(r.bonusesTotalUzs, false)}, Jarima -${P.formatUzs(r.penaltiesTotalUzs, false)}]`
+        ),
+      ];
+      copyToClipboard(lines.join('\n'), 'Oylik xulosasi nusxalandi!');
     });
 
-    // Delegated clicks across cards (Selfie inspect, Quick verify, Quick status, Edit log, Team actions)
-    document.addEventListener('click', async (e) => {
-      const selfieBtn = e.target.closest('[data-open-selfie]');
-      if (selfieBtn) {
-        openSelfieInspectModal(selfieBtn.dataset.openSelfie, selfieBtn.dataset.selfieKind || 'in');
-        return;
-      }
+    // Team & HR Directory Controls
+    $('addUserBtn').addEventListener('click', () => openUserEditModal(null));
+    $('teamSearchInput').addEventListener('input', renderAdminTeam);
+    $('teamFilterChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-team-filter]');
+      if (!btn) return;
+      state.teamFilter = btn.dataset.teamFilter;
+      document.querySelectorAll('#teamFilterChips .chip-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderAdminTeam();
+    });
 
-      const quickVerifyBtn = e.target.closest('[data-quick-verify]');
-      if (quickVerifyBtn) {
-        try {
-          await state.adapter.verifySelfie(
-            state.sessionToken,
-            quickVerifyBtn.dataset.logId,
-            quickVerifyBtn.dataset.quickVerify,
-            ''
-          );
-          await refreshWorkspaceData();
-          showToast('Selfi tasdiqlandi!', 'success');
-        } catch (err) {
-          showToast(err.message || 'Xatolik', 'error');
-        }
-        return;
-      }
+    // Journal Sub-tabs & Controls
+    $('journalSubTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-journal-tab]');
+      if (!btn) return;
+      state.journalTab = btn.dataset.journalTab;
+      document.querySelectorAll('#journalSubTabs .seg-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderAdminJournalSection();
+    });
 
-      const quickStatusBtn = e.target.closest('[data-quick-status]');
-      if (quickStatusBtn) {
-        try {
-          await state.adapter.upsertLog(state.sessionToken, {
-            user_id: quickStatusBtn.dataset.userId,
-            work_date: state.dailyDate || state.serverDate,
-            status: quickStatusBtn.dataset.quickStatus,
-            verification_status: 'admin_entry',
-          });
-          await refreshWorkspaceData();
-          showToast('Holat saqlandi', 'success');
-        } catch (err) {
-          showToast(err.message || 'Xatolik', 'error');
-        }
-        return;
-      }
+    ['logFromInput', 'logToInput', 'logUserSelect', 'logStatusSelect'].forEach((id) => {
+      $(id).addEventListener('change', async () => {
+        await refreshWorkspaceData();
+      });
+    });
+    $('logSearchInput').addEventListener('input', renderAdminShiftsJournal);
+    $('clearLogFiltersBtn').addEventListener('click', () => {
+      $('logFromInput').value = startOfMonthISO(state.serverDate);
+      $('logToInput').value = state.serverDate;
+      $('logUserSelect').value = 'all';
+      $('logStatusSelect').value = 'all';
+      $('logSearchInput').value = '';
+      renderAdminShiftsJournal();
+    });
+    $('exportLogCsvBtn').addEventListener('click', exportJournalCsv);
+    $('journalAddRewardBtn').addEventListener('click', () => openTaskRewardModal(null));
+    $('journalAddAdjBtn').addEventListener('click', () => openAdjustmentModal(null));
+    $('auditSearchInput').addEventListener('input', renderAdminAuditJournal);
 
-      const editDailyUserBtn = e.target.closest('[data-edit-daily-user]');
-      if (editDailyUserBtn) {
-        openLogEditModal({
-          userId: editDailyUserBtn.dataset.editDailyUser,
-          workDate: state.dailyDate || state.serverDate,
+    // Settings Controls
+    $('saveDefaultPayrollSettingsBtn').addEventListener('click', async () => {
+      try {
+        await state.adapter.saveSettings(state.sessionToken, {
+          default_hourly_rate_uzs: Number($('defaultRateInput').value || 25000),
+          default_daily_hours: Number($('defaultHoursInput').value || 9),
+          default_overtime_multiplier: Number($('defaultOtMultInput').value || 1.0),
+          audit_reason: 'Standart soatlik stavka va me\'yorlar yangilandi',
         });
-        return;
-      }
-
-      const editLogBtn = e.target.closest('[data-edit-log]');
-      if (editLogBtn) {
-        openLogEditModal({ logId: editLogBtn.dataset.editLog });
-        return;
-      }
-
-      const editUserBtn = e.target.closest('[data-edit-user]');
-      if (editUserBtn) {
-        openUserEditModal(editUserBtn.dataset.editUser);
-        return;
-      }
-
-      const genInviteBtn = e.target.closest('[data-gen-invite]');
-      if (genInviteBtn) {
-        try {
-          const res = await state.adapter.generateInviteCode(state.sessionToken, genInviteBtn.dataset.genInvite);
-          const u = res.user;
-          state.inviteModalData = { fullName: u.full_name, code: res.invite_code };
-          $('inviteCodeEmployeeLabel').textContent = `${u.full_name} uchun 6-xonali bog'lash kodi (48 soat amal qiladi):`;
-          $('inviteCodeDisplay').textContent = `${res.invite_code.slice(0, 3)} ${res.invite_code.slice(3)}`;
-          openModal('inviteCodeModal');
-          await refreshWorkspaceData();
-        } catch (err) {
-          showToast(err.message || 'Kod yaratishda xatolik', 'error');
-        }
-        return;
-      }
-
-      const mergeBtn = e.target.closest('[data-merge-pending]');
-      if (mergeBtn) {
-        const pendingId = mergeBtn.dataset.mergePending;
-        const sel = $(`mergeSelect_${pendingId}`);
-        if (!sel || !sel.value) return;
-        try {
-          await state.adapter.resolvePending(state.sessionToken, pendingId, 'merge', sel.value);
-          await refreshWorkspaceData();
-          showToast('Telegram ID xodim profiliga biriktirildi!', 'success');
-        } catch (err) {
-          showToast(err.message || 'Biriktirishda xatolik', 'error');
-        }
-        return;
-      }
-
-      const approveNewBtn = e.target.closest('[data-approve-new-pending]');
-      if (approveNewBtn) {
-        try {
-          await state.adapter.resolvePending(state.sessionToken, approveNewBtn.dataset.approveNewPending, 'approve_new');
-          await refreshWorkspaceData();
-          showToast('Yangi xodim tasdiqlandi!', 'success');
-        } catch (err) {
-          showToast(err.message || 'Xatolik', 'error');
-        }
-        return;
-      }
-
-      const rejectPendingBtn = e.target.closest('[data-reject-pending]');
-      if (rejectPendingBtn) {
-        try {
-          await state.adapter.resolvePending(state.sessionToken, rejectPendingBtn.dataset.rejectPending, 'reject');
-          await refreshWorkspaceData();
-          showToast('So\'rov rad etildi', 'info');
-        } catch (err) {
-          showToast(err.message || 'Xatolik', 'error');
-        }
+        await refreshWorkspaceData();
+        showToast('Standart me\'yorlar saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
       }
     });
 
-    // Selfie Inspect Modal
+    $('saveSecuritySettingsBtn').addEventListener('click', async () => {
+      const ids = $('adminIdsInput')
+        .value.split(',')
+        .map((s) => s.trim())
+        .filter((s) => /^\d+$/.test(s));
+      const patch = {
+        admin_telegram_ids: ids,
+        auto_approve_users: $('autoApproveToggle').checked,
+        audit_reason: 'Telegram xavfsizlik sozlamalari yangilandi',
+      };
+      const tok = $('settingsBotTokenInput').value.trim();
+      if (tok) patch.telegram_bot_token = tok;
+
+      try {
+        await state.adapter.saveSettings(state.sessionToken, patch);
+        $('settingsBotTokenInput').value = '';
+        await refreshWorkspaceData();
+        showToast('Xavfsizlik sozlamalari saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    $('useMyGpsBtn').addEventListener('click', async () => {
+      const gps = await requestCurrentGps(8000, true);
+      if (gps.lat === null) {
+        showToast(gps.error || 'GPS olinmadi', 'error');
+        return;
+      }
+      $('officeLatInput').value = gps.lat;
+      $('officeLngInput').value = gps.lng;
+      showToast('Joriy GPS koordinata olindi!', 'success');
+    });
+
+    $('saveGeofenceBtn').addEventListener('click', async () => {
+      try {
+        await state.adapter.saveSettings(state.sessionToken, {
+          office_name: $('officeNameInput').value.trim(),
+          office_lat: Number($('officeLatInput').value),
+          office_lng: Number($('officeLngInput').value),
+          geofence_radius_m: Number($('officeRadiusInput').value || 100),
+          require_gps: $('requireGpsToggle').checked,
+          audit_reason: 'Ishxona GPS geofencing yangilandi',
+        });
+        await refreshWorkspaceData();
+        showToast('GPS sozlamalari saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    $('exportJsonBtn').addEventListener('click', () => {
+      const backup = {
+        version: '4.0.0',
+        exported_at: new Date().toISOString(),
+        settings: state.settings,
+        users: state.users,
+        logs: state.logs,
+        shift_exits: state.shiftExits,
+        task_rewards: state.taskRewards,
+        payroll_adjustments: state.payrollAdjustments,
+        pay_periods: state.payPeriods,
+        audit_logs: state.auditLogs,
+      };
+      downloadFile(`davomat-v4-backup_${state.serverDate}.json`, JSON.stringify(backup, null, 2), 'application/json');
+      showToast('To\'liq JSON zaxira yuklab olindi!', 'success');
+    });
+
+    // Modal Forms: Selfie Inspect
     $('inspectKindTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-inspect-kind]');
       if (!btn) return;
       state.inspectKind = btn.dataset.inspectKind;
       renderSelfieInspectContent();
     });
+
     $('approveSelfieBtn').addEventListener('click', async () => {
-      if (!state.inspectingLogId) return;
       try {
         await state.adapter.verifySelfie(state.sessionToken, state.inspectingLogId, 'approved', '');
         closeModal('selfieInspectModal');
@@ -3949,11 +4758,15 @@
         showToast(err.message || 'Xatolik', 'error');
       }
     });
+
     $('rejectSelfieBtn').addEventListener('click', async () => {
-      if (!state.inspectingLogId) return;
-      const reason = $('rejectReasonInput').value.trim();
       try {
-        await state.adapter.verifySelfie(state.sessionToken, state.inspectingLogId, 'rejected', reason);
+        await state.adapter.verifySelfie(
+          state.sessionToken,
+          state.inspectingLogId,
+          'rejected',
+          $('rejectReasonInput').value.trim()
+        );
         closeModal('selfieInspectModal');
         await refreshWorkspaceData();
         showToast('Selfi rad etildi', 'info');
@@ -3962,34 +4775,40 @@
       }
     });
 
-    // Log Edit Modal
+    // Modal Form: Log Edit
     ['editLogStatusSelect', 'editArrivalInput', 'editDepartureInput'].forEach((id) => {
-      $(id).addEventListener('input', updateLogEditCalcHints);
       $(id).addEventListener('change', updateLogEditCalcHints);
+    });
+    $('editLogUserSelect').addEventListener('change', () => {
+      if (!state.editingLogId) {
+        const emp = state.users.find((u) => u.id === $('editLogUserSelect').value);
+        if (emp) {
+          $('editHourlySnapInput').value = emp.hourly_rate_uzs ?? 25000;
+          $('editStdHoursSnapInput').value = emp.standard_daily_hours ?? 9;
+          $('editOtMultSnapInput').value = emp.overtime_multiplier ?? 1.0;
+        }
+      }
     });
 
     $('logEditForm').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const existing = state.editingLogId ? state.logs.find((l) => l.id === state.editingLogId) : null;
-      const payload = {
-        user_id: $('editLogUserSelect').value,
-        work_date: $('editLogDateInput').value,
-        status: $('editLogStatusSelect').value,
-        arrival_time: $('editArrivalInput').value,
-        departure_time: $('editDepartureInput').value,
-        verification_status: existing ? existing.verification_status : 'admin_entry',
-        rejection_reason: existing ? existing.rejection_reason : '',
-        note: $('editLogNoteInput').value.trim(),
-        penalty_status: $('editPenaltyStatusSelect').value,
-        punishment_status: $('editPunishStatusSelect').value,
-        penalty_reason: $('editPenaltyReasonInput').value.trim(),
-        extra_note: $('editExtraNoteInput').value.trim(),
-      };
       try {
-        await state.adapter.upsertLog(state.sessionToken, payload);
+        await state.adapter.upsertLog(state.sessionToken, {
+          user_id: $('editLogUserSelect').value,
+          work_date: $('editLogDateInput').value,
+          status: $('editLogStatusSelect').value,
+          arrival_time: $('editArrivalInput').value,
+          departure_time: $('editDepartureInput').value,
+          hourly_rate_snapshot: $('editHourlySnapInput').value,
+          standard_hours_snapshot: $('editStdHoursSnapInput').value,
+          overtime_multiplier_snapshot: $('editOtMultSnapInput').value,
+          overtime_approved: $('editOtApprovedToggle').checked,
+          note: $('editLogNoteInput').value.trim(),
+          audit_reason: $('editLogAuditReasonInput').value.trim(),
+        });
         closeModal('logEditModal');
         await refreshWorkspaceData();
-        showToast('Davomat qaydi saqlandi', 'success');
+        showToast('Smena va maosh hisob-kitobi saqlandi!', 'success');
       } catch (err) {
         showToast(err.message || 'Saqlashda xatolik', 'error');
       }
@@ -3997,301 +4816,257 @@
 
     $('deleteLogBtn').addEventListener('click', async () => {
       if (!state.editingLogId) return;
-      if (!window.confirm('Ushbu davomat yozuvini o\'chirishni tasdiqlaysizmi?')) return;
       try {
-        await state.adapter.deleteLog(state.sessionToken, state.editingLogId);
+        await state.adapter.deleteLog(state.sessionToken, state.editingLogId, $('editLogAuditReasonInput').value.trim() || 'Admin o\'chirdi');
         closeModal('logEditModal');
         await refreshWorkspaceData();
-        showToast('Yozuv o\'chirildi', 'info');
+        showToast('Smena yozuvi o\'chirildi', 'info');
       } catch (err) {
         showToast(err.message || 'O\'chirishda xatolik', 'error');
       }
     });
 
-    // Report Controls
-    $('reportViewCardBtn').addEventListener('click', () => {
-      state.reportView = 'card';
-      $('reportViewCardBtn').classList.add('is-active');
-      $('reportViewTableBtn').classList.remove('is-active');
-      renderAdminReport();
-    });
-    $('reportViewTableBtn').addEventListener('click', () => {
-      state.reportView = 'table';
-      $('reportViewTableBtn').classList.add('is-active');
-      $('reportViewCardBtn').classList.remove('is-active');
-      renderAdminReport();
-    });
-    $('reportRangeChips').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-report-range]');
-      if (!btn) return;
-      const r = btn.dataset.reportRange;
-      document.querySelectorAll('#reportRangeChips .chip-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
-      const today = state.serverDate;
-      if (r === 'today') {
-        $('reportFromInput').value = today;
-        $('reportToInput').value = today;
-      } else if (r === 'week') {
-        $('reportFromInput').value = shiftDateISO(today, -6);
-        $('reportToInput').value = today;
-      } else if (r === 'month') {
-        $('reportFromInput').value = startOfMonthISO(today);
-        $('reportToInput').value = today;
-      } else {
-        $('reportFromInput').value = '';
-        $('reportToInput').value = '';
+    // Modal: Batch Attendance
+    $('batchRowsContainer').addEventListener('change', (e) => {
+      if (e.target.matches('[data-batch-status]')) {
+        const row = e.target.closest('.batch-row');
+        const times = row && row.querySelector('.batch-times');
+        if (times) times.hidden = e.target.value !== 'Ishda';
       }
-      renderAdminReport();
-    });
-    ['reportFromInput', 'reportToInput', 'reportUserSelect', 'reportUnpaidToggle'].forEach((id) => {
-      $(id).addEventListener('change', renderAdminReport);
-    });
-    $('exportReportCsvBtn').addEventListener('click', exportReportCsv);
-    $('copyReportBtn').addEventListener('click', () => {
-      const rows = computeReportStats();
-      const from = $('reportFromInput').value || 'Boshi';
-      const to = $('reportToInput').value || state.serverDate;
-      const lines = [
-        `📊 Umumiy davomat hisoboti (${from} — ${to})`,
-        ...rows.map(
-          (r) =>
-            `• ${r.user.full_name}: Erta keldi ${r.earlyInDays} (${r.earlyInMinTotal} daq), Vaqtida ${r.onTimeIn}, Kech qoldi ${r.lateDays} (${r.lateMinTotal} daq), Kech ketdi ${r.lateOutDays} (${r.lateOutMinTotal} daq), Erta ketdi ${r.earlyDays} (${r.earlyMinTotal} daq), Qo'shimcha +${r.extraMinTotal} daq, Sababsiz ${r.absentDays}, Jarima ${r.penaltyCount}, O'talmagan ${r.unpaidCount}`
-        ),
-      ];
-      copyToClipboard(lines.join('\n'), 'Hisobot xulosasi nusxalandi!');
     });
 
-    // Journal Controls
-    [
-      'logFromInput',
-      'logToInput',
-      'logUserSelect',
-      'logStatusSelect',
-      'logVerifySelect',
-      'logUnpaidToggle',
-      'logOutsideToggle',
-    ].forEach((id) => $(id).addEventListener('change', renderAdminJournal));
-    $('logSearchInput').addEventListener('input', renderAdminJournal);
-    $('clearLogFiltersBtn').addEventListener('click', () => {
-      $('logFromInput').value = '';
-      $('logToInput').value = '';
-      $('logUserSelect').value = 'all';
-      $('logStatusSelect').value = 'all';
-      $('logVerifySelect').value = 'all';
-      $('logSearchInput').value = '';
-      $('logUnpaidToggle').checked = false;
-      $('logOutsideToggle').checked = false;
-      renderAdminJournal();
+    $('batchFillAllOnTimeBtn').addEventListener('click', () => {
+      document.querySelectorAll('#batchRowsContainer .batch-row').forEach((row) => {
+        const sel = row.querySelector('[data-batch-status]');
+        const arr = row.querySelector('[data-batch-arr]');
+        const dep = row.querySelector('[data-batch-dep]');
+        const times = row.querySelector('.batch-times');
+        if (sel) sel.value = 'Ishda';
+        if (arr) arr.value = state.settings.work_start;
+        if (dep) dep.value = state.settings.work_end;
+        if (times) times.hidden = false;
+      });
     });
-    $('exportLogCsvBtn').addEventListener('click', exportJournalCsv);
 
-    // Team & User Modal
-    $('addUserBtn').addEventListener('click', () => openUserEditModal(null));
+    $('saveBatchBtn').addEventListener('click', async () => {
+      const date = state.dailyDate || state.serverDate;
+      const entries = [];
+      document.querySelectorAll('#batchRowsContainer .batch-row').forEach((row) => {
+        const uid = row.dataset.batchUser;
+        const st = row.querySelector('[data-batch-status]').value;
+        const arr = row.querySelector('[data-batch-arr]').value;
+        const dep = row.querySelector('[data-batch-dep]').value;
+        entries.push({
+          user_id: uid,
+          work_date: date,
+          status: st,
+          arrival_time: st === 'Ishda' ? arr : '',
+          departure_time: st === 'Ishda' ? dep : '',
+          audit_reason: 'Jamoaviy belgilash orqali saqlandi',
+        });
+      });
+
+      const btn = $('saveBatchBtn');
+      btn.disabled = true;
+      try {
+        await state.adapter.batchUpsertLogs(state.sessionToken, entries);
+        closeModal('batchModal');
+        await refreshWorkspaceData();
+        showToast('Barcha xodimlar davomati saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Modal: User HR Edit
     $('userEditForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const payload = {
         id: state.editingUserId || '',
         full_name: $('userFullNameInput').value.trim(),
+        position_title: $('userPositionInput').value.trim(),
+        phone: $('userPhoneInput').value.trim(),
+        hire_date: $('userHireDateInput').value,
+        hourly_rate_uzs: $('userHourlyRateInput').value,
+        standard_daily_hours: $('userDailyHoursInput').value,
+        overtime_multiplier: $('userOtMultInput').value,
+        employment_status: $('userEmpStatusSelect').value,
+        payment_notes: $('userPaymentNotesInput').value.trim(),
+        emergency_contact: $('userEmergencyInput').value.trim(),
+        role: $('userRoleSelect').value,
         telegram_id: $('userTelegramIdInput').value.trim(),
         telegram_username: $('userUsernameInput').value.trim(),
-        role: $('userRoleSelect').value,
         new_pin: $('userNewPinInput').value.trim(),
-        is_active: $('userActiveToggle').checked,
+        hr_notes: $('userHrNotesInput').value.trim(),
+        audit_reason: $('userAuditReasonInput').value.trim(),
         is_approved: true,
       };
       try {
         await state.adapter.saveUser(state.sessionToken, payload);
         closeModal('userEditModal');
         await refreshWorkspaceData();
-        showToast('Xodim ma\'lumotlari saqlandi', 'success');
+        showToast('Xodim HR va stavka ma\'lumotlari saqlandi!', 'success');
       } catch (err) {
         showToast(err.message || 'Saqlashda xatolik', 'error');
       }
     });
+
     $('deleteUserBtn').addEventListener('click', async () => {
       if (!state.editingUserId) return;
-      if (!window.confirm('Xodimni va uning barcha yozuvlarini o\'chirishni tasdiqlaysizmi?')) return;
       try {
-        await state.adapter.deleteUser(state.sessionToken, state.editingUserId);
+        const res = await state.adapter.deleteUser(state.sessionToken, state.editingUserId);
         closeModal('userEditModal');
         await refreshWorkspaceData();
-        showToast('Xodim o\'chirildi', 'info');
+        showToast(
+          res && res.archived
+            ? 'Xodim tarixiy maosh yozuvlari bilan xavfsiz arxivlandi!'
+            : 'Profil o\'chirildi',
+          'info'
+        );
       } catch (err) {
-        showToast(err.message || 'O\'chirishda xatolik', 'error');
+        showToast(err.message || 'Xatolik', 'error');
       }
     });
 
+    // Modal: Shift Exit CRUD
+    $('shiftExitForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await state.adapter.saveShiftExit(state.sessionToken, {
+          id: state.editingExitId || '',
+          user_id: $('exitUserSelect').value,
+          work_date: $('exitDateInput').value,
+          exit_time: $('exitStartTimeInput').value,
+          return_time: $('exitReturnTimeInput').value,
+          reason: $('exitReasonInput').value.trim(),
+          status: $('exitStatusSelect').value,
+          is_paid: $('exitIsPaidToggle').checked,
+        });
+        closeModal('shiftExitModal');
+        await refreshWorkspaceData();
+        showToast('Vaqtinchalik chiqish saqlandi va smena qayta hisoblandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    $('deleteShiftExitBtn').addEventListener('click', async () => {
+      if (!state.editingExitId) return;
+      try {
+        await state.adapter.deleteShiftExit(state.sessionToken, state.editingExitId, 'Admin o\'chirdi');
+        closeModal('shiftExitModal');
+        await refreshWorkspaceData();
+        showToast('Chiqish yozuvi o\'chirildi', 'info');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    // Modal: Task Reward CRUD
+    $('taskRewardForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await state.adapter.saveTaskReward(state.sessionToken, {
+          id: state.editingRewardId || '',
+          user_id: $('rewardUserSelect').value,
+          work_date: $('rewardDateInput').value,
+          task_title: $('rewardTitleInput').value.trim(),
+          amount_uzs: $('rewardAmountInput').value,
+          note: $('rewardNoteInput').value.trim(),
+          audit_reason: $('rewardNoteInput').value.trim(),
+        });
+        closeModal('taskRewardModal');
+        await refreshWorkspaceData();
+        showToast('Vazifa mukofoti saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    $('deleteTaskRewardBtn').addEventListener('click', async () => {
+      if (!state.editingRewardId) return;
+      try {
+        await state.adapter.deleteTaskReward(state.sessionToken, state.editingRewardId, 'Admin o\'chirdi');
+        closeModal('taskRewardModal');
+        await refreshWorkspaceData();
+        showToast('Vazifa mukofoti o\'chirildi', 'info');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    // Modal: Bonus / Penalty Adjustment CRUD
+    $('adjustmentForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await state.adapter.saveAdjustment(state.sessionToken, {
+          id: state.editingAdjustmentId || '',
+          user_id: $('adjUserSelect').value,
+          work_date: $('adjDateInput').value,
+          kind: $('adjKindSelect').value,
+          amount_uzs: $('adjAmountInput').value,
+          title: $('adjTitleInput').value.trim(),
+          note: $('adjNoteInput').value.trim(),
+          audit_reason: $('adjNoteInput').value.trim(),
+        });
+        closeModal('adjustmentModal');
+        await refreshWorkspaceData();
+        showToast('Bonus / Jarima saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    $('deleteAdjustmentBtn').addEventListener('click', async () => {
+      if (!state.editingAdjustmentId) return;
+      try {
+        await state.adapter.deleteAdjustment(state.sessionToken, state.editingAdjustmentId, 'Admin o\'chirdi');
+        closeModal('adjustmentModal');
+        await refreshWorkspaceData();
+        showToast('Bonus / Jarima o\'chirildi', 'info');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      }
+    });
+
+    // Modal: Employee Inspector -> Edit HR
+    $('empDetailEditHrBtn').addEventListener('click', () => {
+      const uid = state.inspectingEmployeeId;
+      if (uid) openUserEditModal(uid);
+    });
+
+    // Modal: Invite Code Copy
     $('copyInviteMsgBtn').addEventListener('click', () => {
       if (!state.inviteModalData) return;
-      const msg = `Salom, ${state.inviteModalData.fullName}! Davomat tizimiga kirish uchun Telegram botni oching va "6-xonali kod" bo'limiga ushbu kodni kiriting: ${state.inviteModalData.code}`;
-      copyToClipboard(msg, 'Xabar matni nusxalandi!');
+      const msg = `${state.inviteModalData.name}, Davomat botiga ulanish uchun 6-xonali kodingiz: ${state.inviteModalData.code}`;
+      copyToClipboard(msg, 'Kod xabari nusxalandi!');
     });
 
-    // Security & Bot Token Form
-    $('authSecurityForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const patch = {
-        auto_approve_users: $('autoApproveToggle').checked,
-      };
-      const rawToken = $('botTokenInput').value.trim();
-      if (rawToken) {
-        patch.telegram_bot_token = rawToken;
-      }
-      try {
-        await state.adapter.saveSettings(state.sessionToken, patch);
-        $('botTokenInput').value = '';
-        await refreshWorkspaceData();
-        showToast('Xavfsizlik sozlamalari saqlandi!', 'success');
-      } catch (err) {
-        showToast(err.message || 'Xatolik', 'error');
-      }
-    });
-
-    $('clearBotTokenBtn').addEventListener('click', async () => {
-      if (!window.confirm('Saqlangan Bot Tokenni o\'chirishni xohlaysizmi?')) return;
-      try {
-        await state.adapter.saveSettings(state.sessionToken, { telegram_bot_token: '' });
-        await refreshWorkspaceData();
-        showToast('Bot Token o\'chirildi', 'info');
-      } catch (err) {
-        showToast(err.message || 'Xatolik', 'error');
-      }
-    });
-
-    // Geofencing Form
-    $('useMyGpsBtn').addEventListener('click', async () => {
-      showToast('Joriy GPS koordinatangiz olinmoqda...', 'info');
-      const gps = await requestCurrentGps(9000);
-      if (gps.lat === null || gps.lng === null) {
-        showToast(gps.error || 'GPS olinmadi', 'error');
-        return;
-      }
-      $('officeLatInput').value = gps.lat;
-      $('officeLngInput').value = gps.lng;
-      $('previewOfficeMapLink').href = googleMapsUrl(gps.lat, gps.lng);
-      showToast('GPS koordinata maydonlarga qo\'yildi!', 'success');
-    });
-
-    $('geofenceForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const patch = {
-        office_name: $('officeNameInput').value.trim(),
-        office_lat: Number($('officeLatInput').value),
-        office_lng: Number($('officeLngInput').value),
-        geofence_radius_m: Number($('officeRadiusInput').value) || 100,
-        require_gps: $('requireGpsToggle').checked,
-      };
-      try {
-        await state.adapter.saveSettings(state.sessionToken, patch);
-        await refreshWorkspaceData();
-        showToast('GPS va radius sozlamalari saqlandi!', 'success');
-      } catch (err) {
-        showToast(err.message || 'Saqlashda xatolik', 'error');
-      }
-    });
-
-    // JSON Backup Export & Import
-    $('exportJsonBtn').addEventListener('click', () => {
-      const dump = {
-        exported_at: new Date().toISOString(),
-        version: '3.0.0',
-        settings: state.settings,
-        users: state.users,
-        logs: state.logs,
-      };
-      downloadFile(
-        `davomat-backup_${state.serverDate}.json`,
-        JSON.stringify(dump, null, 2),
-        'application/json;charset=utf-8'
-      );
-      showToast('JSON zaxira yuklab olindi', 'success');
-    });
-
-    $('importJsonInput').addEventListener('change', async (e) => {
-      const file = e.target.files && e.target.files[0];
-      e.target.value = '';
-      if (!file) return;
-      try {
-        const txt = await file.text();
-        const parsed = JSON.parse(txt);
-        const rawLogs = Array.isArray(parsed.logs)
-          ? parsed.logs
-          : Array.isArray(parsed.records)
-          ? parsed.records
-          : [];
-        if (!rawLogs.length) {
-          showToast('Faylda davomat yozuvlari topilmadi', 'error');
-          return;
-        }
-
-        const nameToId = new Map(
-          state.users.map((u) => [u.full_name.trim().toLowerCase(), u.id])
-        );
-        const validIds = new Set(state.users.map((u) => u.id));
-        const entries = [];
-
-        for (const item of rawLogs) {
-          let uid = item.user_id && validIds.has(item.user_id) ? item.user_id : null;
-          if (!uid && item.employee) {
-            uid = nameToId.get(String(item.employee).trim().toLowerCase()) || null;
-          }
-          const wDate = item.work_date || item.date;
-          if (!uid || !wDate) continue;
-          entries.push({
-            user_id: uid,
-            work_date: wDate,
-            status: item.status || 'Ishda',
-            arrival_time: item.arrival_time || item.arrivalTime || '',
-            departure_time: item.departure_time || item.departureTime || '',
-            verification_status: item.verification_status || 'admin_entry',
-            note: item.note || '',
-            penalty_status: item.penalty_status || item.penaltyStatus || "Yo'q",
-            penalty_reason: item.penalty_reason || item.penaltyReason || '',
-            punishment_status: item.punishment_status || item.punishmentStatus || 'Talab etilmaydi',
-            extra_note: item.extra_note || item.extraNote || '',
-          });
-        }
-
-        if (!entries.length) {
-          showToast('Mos keluvchi xodim yozuvlari topilmadi', 'error');
-          return;
-        }
-
-        await state.adapter.batchUpsertLogs(state.sessionToken, entries);
-        await refreshWorkspaceData();
-        showToast(`${entries.length} ta yozuv import qilindi!`, 'success');
-      } catch (err) {
-        showToast(err.message || 'JSON faylni o\'qishda xatolik', 'error');
-      }
-    });
-
-    // Profile Modal: Copy Telegram ID, Set Own PIN, Logout
+    // Modal: Profile PIN & Logout
     $('copyMyTgIdBtn').addEventListener('click', () => {
       copyToClipboard($('myProfileTgId').textContent, 'Telegram ID nusxalandi!');
     });
 
     $('ownPinForm').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const newPin = $('ownNewPinInput').value.trim();
-      const curPin = $('ownCurrentPinInput').value.trim();
-      if (newPin.length < 4) {
-        showToast('PIN kamida 4 belgidan iborat bo\'lishi kerak', 'error');
-        return;
-      }
       try {
-        const res = await state.adapter.setOwnPin(state.sessionToken, newPin, curPin);
-        if (!res.ok) {
-          showToast(res.error || 'PIN saqlashda xatolik', 'error');
-          return;
-        }
-        await refreshWorkspaceData();
+        const res = await state.adapter.setOwnPin(
+          state.sessionToken,
+          $('ownNewPinInput').value.trim(),
+          $('ownCurrentPinInput').value.trim()
+        );
+        if (res && res.user) state.me = res.user;
         closeModal('profileModal');
-        showToast('Yangi PIN-parol saqlandi!', 'success');
+        showToast('PIN-parol yangilandi!', 'success');
       } catch (err) {
-        showToast(err.message || 'Xatolik', 'error');
+        showToast(err.message || 'PIN saqlashda xatolik', 'error');
       }
     });
 
     $('logoutBtn').addEventListener('click', async () => {
+      stopRealtimeSync();
       try {
         if (state.adapter && state.sessionToken) {
           await state.adapter.logout(state.sessionToken);
@@ -4301,13 +5076,14 @@
       state.sessionToken = '';
       state.me = null;
       closeModal('profileModal');
-      await bootApplication();
+      showOnlyAuthCard('authLoginCard');
+      switchAuthTab('pin');
       showToast('Tizimdan chiqdingiz', 'info');
     });
   }
 
   // ==========================================================================
-  // 13. ISHGA TUSHIRISH (BOOTSTRAP)
+  // 12. ISHGA TUSHIRISH
   // ==========================================================================
 
   function registerServiceWorker() {
@@ -4318,11 +5094,10 @@
 
   document.addEventListener('DOMContentLoaded', () => {
     initTelegramWebApp();
-    const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) || (state.tgWebApp ? 'auto' : 'light');
-    applyTheme(savedTheme);
+    applyTheme(localStorage.getItem(STORAGE_KEYS.THEME) || 'light');
     bindEventListeners();
     registerServiceWorker();
-    setInterval(tickServerClock, 15000);
+    setInterval(tickClock, 15000);
     bootApplication();
   });
 })();
