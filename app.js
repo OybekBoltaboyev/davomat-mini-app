@@ -575,6 +575,9 @@
     try {
       tg.ready();
       tg.expand();
+      if (typeof tg.disableVerticalSwipes === 'function') {
+        tg.disableVerticalSwipes();
+      }
       if (tg.LocationManager && typeof tg.LocationManager.init === 'function' && !tg.LocationManager.isInited) {
         tg.LocationManager.init(() => {
           state.tgLocationReady = true;
@@ -3616,9 +3619,27 @@
   // 10. MODALLAR VA TAHRIRLASH OYNALARI
   // ==========================================================================
 
+  let modalZCounter = 0;
+
+  function syncOpenModalBodyState() {
+    const hasOpen = document.querySelectorAll('.modal-backdrop:not([hidden])').length > 0;
+    document.documentElement.classList.toggle('has-open-modal', hasOpen);
+    document.body.classList.toggle('has-open-modal', hasOpen);
+    if (!hasOpen) {
+      modalZCounter = 0;
+    }
+  }
+
   function openModal(id) {
     const el = $(id);
-    if (el) el.hidden = false;
+    if (!el) return;
+    el.hidden = false;
+    el.style.zIndex = String(60 + ++modalZCounter);
+    const sheet = el.querySelector('.modal-sheet');
+    if (sheet) sheet.scrollTop = 0;
+    const body = el.querySelector('.modal-body');
+    if (body) body.scrollTop = 0;
+    syncOpenModalBodyState();
   }
 
   function closeModal(id) {
@@ -3629,7 +3650,11 @@
       state.inspectingEmployeeId = null;
     }
     const el = $(id);
-    if (el) el.hidden = true;
+    if (el) {
+      el.hidden = true;
+      el.style.zIndex = '';
+    }
+    syncOpenModalBodyState();
   }
 
   function openSelfieInspectModal(logId, preferredKind = 'in') {
@@ -3993,6 +4018,45 @@
 
   function bindEventListeners() {
     $('themeToggleBtn').addEventListener('click', toggleTheme);
+
+    document.addEventListener('focusin', (e) => {
+      const target = /** @type {any} */ (e.target);
+      if (!target || typeof target.matches !== 'function') return;
+      if (!target.matches('input, select, textarea')) return;
+      const body = target.closest ? target.closest('.modal-body') : null;
+      if (!body) return;
+      const sheet = target.closest('.modal-sheet');
+      if (sheet) sheet.scrollTop = 0;
+      setTimeout(() => {
+        if (sheet) sheet.scrollTop = 0;
+        if (typeof target.scrollIntoView === 'function') {
+          try {
+            target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          } catch (_) {
+            target.scrollIntoView(false);
+          }
+        }
+      }, 80);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not([hidden])'));
+      if (!openModals.length) return;
+      let topModal = /** @type {any} */ (openModals[0]);
+      let topZ = Number(topModal.style && topModal.style.zIndex) || 0;
+      for (const m of openModals.slice(1)) {
+        const el = /** @type {any} */ (m);
+        const z = Number(el.style && el.style.zIndex) || 0;
+        if (z >= topZ) {
+          topZ = z;
+          topModal = el;
+        }
+      }
+      if (topModal && topModal.id) {
+        closeModal(topModal.id);
+      }
+    });
 
     document.addEventListener('click', async (e) => {
       const closeBtn = e.target.closest('[data-close-modal]');

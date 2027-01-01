@@ -132,6 +132,12 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+html.has-open-modal,
+body.has-open-modal {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 button,
 input,
 select,
@@ -1536,7 +1542,9 @@ a:hover {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  padding: 0;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 0 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 @media (min-width: 600px) {
@@ -1549,12 +1557,23 @@ a:hover {
 .modal-sheet {
   width: 100%;
   max-width: 520px;
+  max-height: 90vh;
   max-height: 92dvh;
+  min-height: 0;
   background: var(--bg-elevated);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-sheet > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
   overflow: hidden;
 }
 
@@ -1572,6 +1591,8 @@ a:hover {
   gap: 10px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  background: var(--bg-elevated);
 }
 
 .modal-title {
@@ -1581,8 +1602,25 @@ a:hover {
 }
 
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 16px;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.modal-body::-webkit-scrollbar {
+  width: 5px;
+}
+
+.modal-body::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: var(--radius-pill);
 }
 
 .modal-footer {
@@ -1592,6 +1630,8 @@ a:hover {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
 }
 
 .camera-viewfinder {
@@ -1701,7 +1741,7 @@ a:hover {
   left: 50%;
   bottom: calc(76px + var(--safe-bottom));
   transform: translateX(-50%);
-  z-index: 90;
+  z-index: 120;
   display: flex;
   flex-direction: column;
   align-items: center;
