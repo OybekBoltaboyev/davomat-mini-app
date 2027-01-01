@@ -271,8 +271,17 @@ CREATE TABLE public.shift_exits (
   return_time text NOT NULL DEFAULT '',
   duration_minutes integer NOT NULL DEFAULT 0 CHECK (duration_minutes >= 0),
   reason text NOT NULL DEFAULT '',
+  exit_selfie_url text NOT NULL DEFAULT '',
+  exit_lat double precision,
+  exit_lng double precision,
+  exit_distance_meters integer CHECK (exit_distance_meters IS NULL OR exit_distance_meters >= 0),
+  return_selfie_url text NOT NULL DEFAULT '',
+  return_lat double precision,
+  return_lng double precision,
+  return_distance_meters integer CHECK (return_distance_meters IS NULL OR return_distance_meters >= 0),
   is_paid boolean NOT NULL DEFAULT false,
   status text NOT NULL DEFAULT 'approved' CHECK (status IN ('pending', 'approved', 'rejected')),
+  rejection_reason text NOT NULL DEFAULT '',
   approved_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
   approved_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -2200,7 +2209,7 @@ BEGIN
       RAISE EXCEPTION 'Bugun ketish allaqachon qayd etilgan (%).', v_existing.departure_time;
     END IF;
 
-    -- Agar xodim vaqtincha chiqishni yopmasdan "Ketdim" bossa, chiqishni shu vaqtda avtomatik yopish
+    -- Agar xodim vaqtincha chiqishni yopmasdan "Ketdim" bossa, chiqishni shu ketish selfisi bilan avtomatik yopish
     FOR v_open_exit IN
       SELECT * FROM public.shift_exits
       WHERE attendance_id = v_existing.id AND return_time = ''
@@ -2211,6 +2220,10 @@ BEGIN
       UPDATE public.shift_exits
       SET return_time = v_local_time,
           duration_minutes = greatest(0, v_exit_dur),
+          return_selfie_url = CASE WHEN coalesce(return_selfie_url, '') = '' THEN p_selfie_url ELSE return_selfie_url END,
+          return_lat = coalesce(return_lat, p_lat),
+          return_lng = coalesce(return_lng, p_lng),
+          return_distance_meters = coalesce(return_distance_meters, v_distance),
           updated_at = now()
       WHERE id = v_open_exit.id;
     END LOOP;
@@ -2246,12 +2259,16 @@ BEGIN
 END;
 $$;
 
--- 6.3. Xodim: Faol smena davomida vaqtincha chiqish va qaytishni belgilash
+-- 6.3. Xodim: Faol smena davomida vaqtincha chiqish va qaytishni jonli selfi bilan belgilash
+DROP FUNCTION IF EXISTS public.rpc_employee_log_exit(text, text, text, uuid);
 CREATE OR REPLACE FUNCTION public.rpc_employee_log_exit(
   p_session_token text,
   p_action text,
   p_reason text DEFAULT '',
-  p_exit_id uuid DEFAULT NULL
+  p_exit_id uuid DEFAULT NULL,
+  p_selfie_url text DEFAULT '',
+  p_lat double precision DEFAULT NULL,
+  p_lng double precision DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -2269,9 +2286,29 @@ DECLARE
   v_start_m integer;
   v_end_m integer;
   v_dur integer;
+  v_distance integer := NULL;
+  v_clean_reason text := trim(coalesce(p_reason, ''));
+  v_clean_selfie text := trim(coalesce(p_selfie_url, ''));
 BEGIN
   v_user := public.require_session_user(p_session_token, false);
+
+  IF p_action NOT IN ('start_exit', 'end_exit') THEN
+    RAISE EXCEPTION 'Noto''g''ri amal: %', p_action;
+  END IF;
+
+  IF v_clean_selfie = '' THEN
+    RAISE EXCEPTION 'Vaqtincha chiqish va qaytishni tasdiqlash uchun jonli selfi yuborish shart.';
+  END IF;
+
   SELECT * INTO v_settings FROM public.settings WHERE id = 1;
+
+  IF v_settings.require_gps AND (p_lat IS NULL OR p_lng IS NULL) THEN
+    RAISE EXCEPTION 'GPS joylashuv majburiy. Telefoningizda geolokatsiyaga ruxsat bering.';
+  END IF;
+
+  IF p_lat IS NOT NULL AND p_lng IS NOT NULL THEN
+    v_distance := public.calculate_distance_meters(p_lat, p_lng, v_settings.office_lat, v_settings.office_lng);
+  END IF;
 
   v_local := now() AT TIME ZONE coalesce(nullif(v_settings.timezone, ''), 'Asia/Tashkent');
   v_work_date := v_local::date;
@@ -2300,23 +2337,32 @@ BEGIN
     LIMIT 1;
 
     IF FOUND THEN
-      RETURN jsonb_build_object('ok', true, 'idempotent', true, 'exit', to_jsonb(v_exit));
+      RETURN jsonb_build_object(
+        'ok', true,
+        'idempotent', true,
+        'exit', to_jsonb(v_exit),
+        'server_now', public.get_server_now()
+      );
     END IF;
 
-    IF char_length(trim(coalesce(p_reason, ''))) < 2 THEN
+    IF char_length(v_clean_reason) < 2 THEN
       RAISE EXCEPTION 'Vaqtincha chiqish sababini kiriting.';
     END IF;
 
     INSERT INTO public.shift_exits (
       attendance_id, user_id, work_date, exit_time, return_time,
-      duration_minutes, reason, is_paid, status
+      duration_minutes, reason,
+      exit_selfie_url, exit_lat, exit_lng, exit_distance_meters,
+      is_paid, status, rejection_reason
     )
     VALUES (
       v_log.id, v_user.id, v_work_date, v_local_time, '',
-      0, trim(p_reason), false, 'pending'
+      0, v_clean_reason,
+      v_clean_selfie, p_lat, p_lng, v_distance,
+      false, 'pending', ''
     )
     RETURNING * INTO v_exit;
-  ELSIF p_action = 'end_exit' THEN
+  ELSE
     SELECT * INTO v_exit
     FROM public.shift_exits
     WHERE attendance_id = v_log.id
@@ -2336,13 +2382,22 @@ BEGIN
     UPDATE public.shift_exits
     SET return_time = v_local_time,
         duration_minutes = greatest(1, v_dur),
+        return_selfie_url = v_clean_selfie,
+        return_lat = p_lat,
+        return_lng = p_lng,
+        return_distance_meters = v_distance,
+        reason = CASE
+          WHEN v_clean_reason = '' OR v_clean_reason = v_exit.reason THEN v_exit.reason
+          WHEN coalesce(v_exit.reason, '') = '' THEN 'Qaytish: ' || v_clean_reason
+          ELSE v_exit.reason || ' | Qaytish: ' || v_clean_reason
+        END,
+        status = 'pending',
+        rejection_reason = '',
         updated_at = now()
     WHERE id = v_exit.id
     RETURNING * INTO v_exit;
 
     PERFORM public.recalculate_shift_payroll(v_log.id);
-  ELSE
-    RAISE EXCEPTION 'Noto''g''ri amal: %', p_action;
   END IF;
 
   RETURN jsonb_build_object(
@@ -3090,6 +3145,59 @@ BEGIN
 END;
 $$;
 
+-- 6.11b. Admin: Vaqtinchalik chiqish / qaytish selfisini tasdiqlash yoki rad etish (+ Recalculate + Audit)
+CREATE OR REPLACE FUNCTION public.rpc_admin_verify_exit_selfie(
+  p_session_token text,
+  p_exit_id uuid,
+  p_decision text,
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_old public.shift_exits%ROWTYPE;
+  v_saved public.shift_exits%ROWTYPE;
+  v_log public.attendance_logs%ROWTYPE;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+
+  IF p_decision NOT IN ('approved', 'rejected', 'pending') THEN
+    RAISE EXCEPTION 'Noto''g''ri qaror: %', p_decision;
+  END IF;
+
+  SELECT * INTO v_old FROM public.shift_exits WHERE id = p_exit_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Vaqtinchalik chiqish yozuvi topilmadi.';
+  END IF;
+
+  PERFORM public.assert_date_unlocked(v_old.work_date);
+
+  UPDATE public.shift_exits
+  SET status = p_decision,
+      approved_by = v_admin.id,
+      approved_at = now(),
+      rejection_reason = CASE WHEN p_decision = 'rejected' THEN trim(coalesce(p_reason, '')) ELSE '' END,
+      updated_at = now()
+  WHERE id = p_exit_id
+  RETURNING * INTO v_saved;
+
+  v_log := public.recalculate_shift_payroll(v_saved.attendance_id);
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_saved.user_id, 'shift_exits', v_saved.id::text, 'VERIFY',
+    jsonb_build_object('status', v_old.status),
+    jsonb_build_object('status', v_saved.status, 'rejection_reason', v_saved.rejection_reason),
+    coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Chiqish/qaytish selfi tekshiruvi: ' || p_decision)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'exit', to_jsonb(v_saved), 'log', to_jsonb(v_log));
+END;
+$$;
+
 -- 6.12. Admin: Smena yozuvini o'chirish (+ Period Lock + Audit)
 DROP FUNCTION IF EXISTS public.rpc_admin_delete_log(text, uuid);
 CREATE OR REPLACE FUNCTION public.rpc_admin_delete_log(
@@ -3621,7 +3729,7 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_set_own_pin(text, text, text),
   public.rpc_get_workspace_data(text, date, date),
   public.rpc_employee_submit_check(text, text, text, double precision, double precision, text),
-  public.rpc_employee_log_exit(text, text, text, uuid),
+  public.rpc_employee_log_exit(text, text, text, uuid, text, double precision, double precision),
   public.rpc_admin_save_settings(text, jsonb),
   public.rpc_admin_save_user(text, jsonb),
   public.rpc_admin_delete_user(text, uuid),
@@ -3630,6 +3738,7 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_admin_upsert_log(text, jsonb),
   public.rpc_admin_batch_upsert_logs(text, jsonb),
   public.rpc_admin_verify_selfie(text, uuid, text, text),
+  public.rpc_admin_verify_exit_selfie(text, uuid, text, text),
   public.rpc_admin_delete_log(text, uuid, text),
   public.rpc_admin_save_shift_exit(text, jsonb),
   public.rpc_admin_delete_shift_exit(text, uuid, text),

@@ -34,7 +34,7 @@
     SESSION_TOKEN: 'davomat_v3_session_token',
     CUSTOM_SUPABASE: 'davomat_v3_custom_supabase',
     THEME: 'davomat_v3_theme',
-    DEMO_DB: 'davomat_v4_demo_db',
+    DEMO_DB: 'davomat_v4_3_demo_db',
   };
 
   const DEFAULT_SETTINGS = {
@@ -117,8 +117,11 @@
     lastGps: null,
     tgLocationReady: false,
     pendingSelfie: null,
+    pendingExitReason: '',
 
+    inspectTargetType: 'log', // 'log' | 'exit'
     inspectingLogId: null,
+    inspectingExitId: null,
     inspectKind: 'in',
     editingLogId: null,
     editingUserId: null,
@@ -735,6 +738,9 @@
           p_action: p.action,
           p_reason: p.reason || '',
           p_exit_id: p.exitId || null,
+          p_selfie_url: p.selfieUrl || '',
+          p_lat: p.lat ?? null,
+          p_lng: p.lng ?? null,
         }),
       saveSettings: (token, patch) =>
         callRpc('rpc_admin_save_settings', {
@@ -777,6 +783,13 @@
         callRpc('rpc_admin_verify_selfie', {
           p_session_token: token,
           p_log_id: logId,
+          p_decision: decision,
+          p_reason: reason,
+        }),
+      verifyExitSelfie: (token, exitId, decision, reason = '') =>
+        callRpc('rpc_admin_verify_exit_selfie', {
+          p_session_token: token,
+          p_exit_id: exitId,
           p_decision: decision,
           p_reason: reason,
         }),
@@ -927,8 +940,13 @@
         return_time: '14:00',
         duration_minutes: 60,
         reason: 'Shaxsiy ish (bank)',
+        exit_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '13:00 Chiqdi'),
+        exit_distance_meters: 16,
+        return_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '14:00 Qaytdi'),
+        return_distance_meters: 12,
         is_paid: false,
         status: 'approved',
+        rejection_reason: '',
       },
       {
         id: 'demo-exit-2',
@@ -939,8 +957,13 @@
         return_time: '16:20',
         duration_minutes: 20,
         reason: 'Do\'kon topshirig\'i',
+        exit_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '16:00 Chiqdi'),
+        exit_distance_meters: 18,
+        return_selfie_url: makeDemoSelfieSvgUrl('Azizbek', '16:20 Qaytdi'),
+        return_distance_meters: 15,
         is_paid: true,
         status: 'approved',
+        rejection_reason: '',
       },
     ];
 
@@ -1091,9 +1114,14 @@
         const db = loadOrInitDemoDb();
         const now = formatTzParts(new Date(), db.settings.timezone);
         assertDemoUnlocked(db, now.date);
+        if (!p.selfieUrl) throw new Error('Chiqib-kelishni tasdiqlash uchun jonli selfi yuborish shart.');
         const me = state.demoRole === 'employee' ? db.users[1] : db.users[0];
         const log = db.logs.find((l) => l.user_id === me.id && l.work_date === now.date);
         if (!log) throw new Error('Faol smena topilmadi.');
+        const dist =
+          p.lat !== null && p.lat !== undefined && p.lng !== null && p.lng !== undefined
+            ? calculateDistanceMeters(p.lat, p.lng, db.settings.office_lat, db.settings.office_lng)
+            : null;
         if (p.action === 'start_exit') {
           const ex = {
             id: genUuid(),
@@ -1104,8 +1132,17 @@
             return_time: '',
             duration_minutes: 0,
             reason: p.reason,
+            exit_selfie_url: p.selfieUrl,
+            exit_lat: p.lat ?? null,
+            exit_lng: p.lng ?? null,
+            exit_distance_meters: dist,
+            return_selfie_url: '',
+            return_lat: null,
+            return_lng: null,
+            return_distance_meters: null,
             is_paid: false,
             status: 'pending',
+            rejection_reason: '',
           };
           db.shiftExits.push(ex);
           saveDemoDb(db);
@@ -1115,6 +1152,15 @@
           if (!ex) throw new Error('Faol chiqish topilmadi.');
           ex.return_time = now.time;
           ex.duration_minutes = Math.max(1, (P.parseMinutes(now.time) || 0) - (P.parseMinutes(ex.exit_time) || 0));
+          ex.return_selfie_url = p.selfieUrl;
+          ex.return_lat = p.lat ?? null;
+          ex.return_lng = p.lng ?? null;
+          ex.return_distance_meters = dist;
+          if (p.reason && p.reason !== ex.reason) {
+            ex.reason = ex.reason ? `${ex.reason} | Qaytish: ${p.reason}` : `Qaytish: ${p.reason}`;
+          }
+          ex.status = 'pending';
+          ex.rejection_reason = '';
           saveDemoDb(db);
           return { ok: true, exit: ex };
         }
@@ -1234,6 +1280,17 @@
         }
         saveDemoDb(db);
         return { ok: true, log: row };
+      },
+      verifyExitSelfie: async (_t, exitId, decision, reason) => {
+        const db = loadOrInitDemoDb();
+        const ex = db.shiftExits.find((x) => x.id === exitId);
+        if (ex) {
+          ex.status = decision;
+          ex.rejection_reason = decision === 'rejected' ? reason : '';
+          addDemoAudit(db, 'VERIFY', 'shift_exits', exitId, ex.user_id, reason || `Chiqish selfisi: ${decision}`);
+        }
+        saveDemoDb(db);
+        return { ok: true, exit: ex };
       },
       deleteLog: async (_t, logId, reason) => {
         const db = loadOrInitDemoDb();
@@ -2005,13 +2062,41 @@
             : ex.is_paid && ex.status === 'approved'
             ? '<span class="badge badge-green">To\'lanadigan</span>'
             : `<span class="badge badge-amber">To'lanmaydigan${ex.return_time ? ` (-${ex.duration_minutes} daq)` : ''}</span>`;
+        const verifyBadge =
+          ex.status === 'pending' && (ex.exit_selfie_url || ex.return_selfie_url)
+            ? '<span class="badge badge-blue">Selfi tekshirilmoqda</span>'
+            : ex.status === 'approved' && (ex.exit_selfie_url || ex.return_selfie_url)
+            ? '<span class="badge badge-green">Selfi ✓</span>'
+            : '';
+        const selfieBtns =
+          ex.exit_selfie_url || ex.return_selfie_url
+            ? `<div class="exit-chip-actions">
+                ${
+                  ex.exit_selfie_url
+                    ? `<button type="button" class="btn btn-soft btn-xs" data-open-exit-selfie="${escapeHtml(ex.id)}" data-selfie-kind="in">Chiqish selfi</button>`
+                    : ''
+                }
+                ${
+                  ex.return_selfie_url
+                    ? `<button type="button" class="btn btn-soft btn-xs" data-open-exit-selfie="${escapeHtml(ex.id)}" data-selfie-kind="out">Qaytish selfi</button>`
+                    : ''
+                }
+              </div>`
+            : '';
         return `
           <div class="exit-chip-row">
             <div class="exit-chip-main">
               <strong>${escapeHtml(ex.exit_time)} → ${escapeHtml(ex.return_time || '...')}</strong>
               ${typeBadge}
+              ${verifyBadge}
               <span>${escapeHtml(ex.reason || '')}</span>
+              ${
+                ex.status === 'rejected' && ex.rejection_reason
+                  ? `<span class="badge badge-red">Sabab: ${escapeHtml(ex.rejection_reason)}</span>`
+                  : ''
+              }
             </div>
+            ${selfieBtns}
           </div>
         `;
       })
@@ -2511,8 +2596,13 @@
     state.cameraAction = action;
     state.cameraGpsPromise = null;
 
-    $('cameraCaptureTitle').textContent =
-      action === 'check_in' ? 'Keldim — Jonli old kamera' : 'Ketdim — Jonli old kamera';
+    const cameraTitles = {
+      check_in: 'Keldim — Jonli old kamera',
+      check_out: 'Ketdim — Jonli old kamera',
+      start_exit: 'Vaqtincha chiqish — Jonli old kamera',
+      end_exit: 'Ishga qaytish — Jonli old kamera',
+    };
+    $('cameraCaptureTitle').textContent = cameraTitles[action] || 'Jonli old kamera';
     $('cameraErrorBox').hidden = true;
     $('cameraErrorBox').textContent = '';
     $('cameraRetryBtn').hidden = true;
@@ -2685,10 +2775,15 @@
     const p = state.pendingSelfie;
     if (!p) return;
 
-    $('selfieSubmitTitle').textContent =
-      p.action === 'check_in' ? 'Keldim (Selfi) — Tasdiqlash' : 'Ketdim (Selfi) — Tasdiqlash';
+    const submitTitles = {
+      check_in: 'Keldim (Selfi) — Tasdiqlash',
+      check_out: 'Ketdim (Selfi) — Tasdiqlash',
+      start_exit: 'Chiqdim (Selfi) — Tasdiqlash',
+      end_exit: 'Qaytdim (Selfi) — Tasdiqlash',
+    };
+    $('selfieSubmitTitle').textContent = submitTitles[p.action] || 'Selfi — Tasdiqlash';
     $('selfiePreviewImg').src = p.dataUrl;
-    $('selfieNoteInput').value = '';
+    $('selfieNoteInput').value = p.action === 'start_exit' ? state.pendingExitReason || '' : '';
 
     const nowMin = P.parseMinutes(state.serverTime) ?? 0;
     const startMin = P.parseMinutes(state.settings.work_start) ?? 540;
@@ -2706,7 +2801,7 @@
           : earlyIn > 0
           ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (${earlyIn} daq erta)</span>`
           : `<span class="badge badge-green tabular">Server: ${escapeHtml(state.serverTime)} (Vaqtida)</span>`;
-    } else {
+    } else if (p.action === 'check_out') {
       const early = Math.max(0, endMin - nowMin);
       const lateOut = Math.max(0, nowMin - endMin);
       isLateOrEarly = early > 0;
@@ -2716,6 +2811,17 @@
           : lateOut > 0
           ? `<span class="badge badge-blue tabular">Server: ${escapeHtml(state.serverTime)} (+${lateOut} daq kech)</span>`
           : `<span class="badge badge-green tabular">Server: ${escapeHtml(state.serverTime)} (Vaqtida)</span>`;
+    } else if (p.action === 'start_exit') {
+      timeBadge = `<span class="badge badge-amber tabular">Chiqish vaqti: ${escapeHtml(state.serverTime)}</span>`;
+    } else {
+      const activeEx = state.me
+        ? state.shiftExits.find((e) => e.user_id === state.me.id && e.work_date === state.serverDate && !e.return_time)
+        : null;
+      const exStartMin = activeEx ? P.parseMinutes(activeEx.exit_time) : null;
+      const durMin = exStartMin !== null ? Math.max(1, nowMin >= exStartMin ? nowMin - exStartMin : nowMin + 1440 - exStartMin) : null;
+      timeBadge = `<span class="badge badge-blue tabular">Qaytish: ${escapeHtml(state.serverTime)}${
+        durMin !== null ? ` (${durMin} daq)` : ''
+      }</span>`;
     }
 
     const sizeBadge = `<span class="badge badge-neutral tabular">${p.sizeKb} KB</span>`;
@@ -2730,9 +2836,18 @@
     }
 
     $('selfieSubmitBadges').innerHTML = `${timeBadge}${gpsBadge}${sizeBadge}`;
-    $('selfieNoteLabel').textContent = isLateOrEarly
-      ? 'Kech qolish yoki erta ketish sababi (izoh qoldiring)'
-      : 'Izoh (ixtiyoriy)';
+    if (p.action === 'start_exit') {
+      $('selfieNoteLabel').textContent = 'Vaqtincha chiqish sababi (majburiy)';
+      $('selfieNoteInput').placeholder = 'Masalan: Tushlik, bank ishi, topshiriq...';
+    } else if (p.action === 'end_exit') {
+      $('selfieNoteLabel').textContent = 'Qaytish izohi (ixtiyoriy)';
+      $('selfieNoteInput').placeholder = 'Qo\'shimcha izoh bo\'lsa yozing...';
+    } else {
+      $('selfieNoteLabel').textContent = isLateOrEarly
+        ? 'Kech qolish yoki erta ketish sababi (izoh qoldiring)'
+        : 'Izoh (ixtiyoriy)';
+      $('selfieNoteInput').placeholder = 'Kech qolish yoki erta ketish sababi bo\'lsa yozing...';
+    }
 
     openModal('selfieSubmitModal');
   }
@@ -2746,27 +2861,56 @@
       return;
     }
 
+    const noteVal = $('selfieNoteInput').value.trim();
+    if (p.action === 'start_exit' && noteVal.length < 2) {
+      $('selfieNoteInput').focus();
+      showToast('Vaqtincha chiqish sababini kiriting', 'error');
+      return;
+    }
+
     const btn = $('confirmSelfieSubmitBtn');
     btn.disabled = true;
     btn.textContent = 'Yuborilmoqda...';
 
     try {
       const selfieUrl = await state.adapter.uploadSelfie(p.blob, state.serverDate, p.dataUrl);
-      await state.adapter.submitCheck(state.sessionToken, {
-        action: p.action,
-        selfieUrl,
-        lat: p.lat,
-        lng: p.lng,
-        note: $('selfieNoteInput').value.trim(),
-      });
+      if (p.action === 'start_exit' || p.action === 'end_exit') {
+        const activeEx =
+          p.action === 'end_exit' && state.me
+            ? state.shiftExits.find((e) => e.user_id === state.me.id && e.work_date === state.serverDate && !e.return_time)
+            : null;
+        await state.adapter.employeeLogExit(state.sessionToken, {
+          action: p.action,
+          reason: noteVal,
+          exitId: activeEx ? activeEx.id : null,
+          selfieUrl,
+          lat: p.lat,
+          lng: p.lng,
+        });
+        if (p.action === 'start_exit') {
+          state.pendingExitReason = '';
+          $('empExitReasonInput').value = '';
+        }
+      } else {
+        await state.adapter.submitCheck(state.sessionToken, {
+          action: p.action,
+          selfieUrl,
+          lat: p.lat,
+          lng: p.lng,
+          note: noteVal,
+        });
+      }
 
       state.pendingSelfie = null;
       closeModal('selfieSubmitModal');
       await refreshWorkspaceData();
-      showToast(
-        p.action === 'check_in' ? 'Kelish muvaffaqiyatli qayd etildi!' : 'Ketish va smena hisob-kitobi saqlandi!',
-        'success'
-      );
+      const toastMap = {
+        check_in: 'Kelish va selfi muvaffaqiyatli qayd etildi!',
+        check_out: 'Ketish va smena hisob-kitobi saqlandi!',
+        start_exit: 'Vaqtincha chiqish va selfi qayd etildi!',
+        end_exit: 'Ishga qaytish va selfi qayd etildi!',
+      };
+      showToast(toastMap[p.action] || 'Muvaffaqiyatli saqlandi!', 'success');
     } catch (err) {
       showToast(err.message || 'Yuborishda xatolik yuz berdi', 'error');
     } finally {
@@ -2879,6 +3023,8 @@
       const calc = log ? P.computeShiftBreakdown(log, exits, user, state.settings) : null;
       const hasOpenExit = exits.some((e) => !e.return_time);
 
+      const hasPendingExit = exits.some((e) => e.status === 'pending');
+
       if (log && log.status === 'Ishda') {
         presentCount++;
         if (calc && calc.isOpenShift) openShiftCount++;
@@ -2886,11 +3032,14 @@
       }
       if (calc && calc.flaggedLongShift) longShiftCount++;
       if (hasOpenExit) onExitCount++;
-      if (log && log.verification_status === 'pending' && (log.check_in_selfie_url || log.check_out_selfie_url)) {
+      if (
+        (log && log.verification_status === 'pending' && (log.check_in_selfie_url || log.check_out_selfie_url)) ||
+        hasPendingExit
+      ) {
         pendingSelfieCount++;
       }
 
-      return { user, log, exits, calc, hasOpenExit };
+      return { user, log, exits, calc, hasOpenExit, hasPendingExit };
     });
 
     $('dailyKpiGrid').innerHTML = `
@@ -2902,7 +3051,7 @@
       <div class="kpi-card"><div class="kpi-val">${pendingSelfieCount}</div><div class="kpi-label">Selfi kutmoqda</div></div>
     `;
 
-    const filtered = rows.filter(({ log, calc, hasOpenExit }) => {
+    const filtered = rows.filter(({ log, calc, hasOpenExit, hasPendingExit }) => {
       const f = state.dailyFilter;
       if (f === 'all') return true;
       if (f === 'present') return log && log.status === 'Ishda';
@@ -2910,7 +3059,7 @@
       if (f === 'long_shift') return calc && calc.flaggedLongShift;
       if (f === 'on_exit') return hasOpenExit;
       if (f === 'late') return log && log.status === 'Ishda' && Number(log.late_minutes || 0) > 0;
-      if (f === 'pending') return log && log.verification_status === 'pending';
+      if (f === 'pending') return (log && log.verification_status === 'pending') || hasPendingExit;
       if (f === 'outside') return log && isLogOutsideRadius(log);
       if (f === 'absent') return !log || log.status === 'Sababsiz kelmadi';
       return true;
@@ -2967,9 +3116,25 @@
                             : `To'lanmaydigan (-${ex.duration_minutes}d)`
                         }
                       </span>
+                      ${ex.status === 'pending' ? '<span class="badge badge-blue">Selfi kutmoqda</span>' : ''}
                       <span>${escapeHtml(ex.reason || '')}</span>
                     </div>
                     <div class="exit-chip-actions">
+                      ${
+                        ex.exit_selfie_url
+                          ? `<button type="button" class="btn btn-soft btn-xs" data-open-exit-selfie="${escapeHtml(ex.id)}" data-selfie-kind="in">Chiqish selfi</button>`
+                          : ''
+                      }
+                      ${
+                        ex.return_selfie_url
+                          ? `<button type="button" class="btn btn-soft btn-xs" data-open-exit-selfie="${escapeHtml(ex.id)}" data-selfie-kind="out">Qaytish selfi</button>`
+                          : ''
+                      }
+                      ${
+                        ex.status === 'pending'
+                          ? `<button type="button" class="btn btn-success btn-xs" data-quick-verify-exit="approved" data-exit-id="${escapeHtml(ex.id)}">✓</button>`
+                          : ''
+                      }
                       <button type="button" class="btn btn-soft btn-xs" data-edit-exit="${escapeHtml(ex.id)}">Tahrir</button>
                     </div>
                   </div>`
@@ -3792,7 +3957,9 @@
     const log = state.logs.find((l) => l.id === logId);
     if (!log) return;
 
+    state.inspectTargetType = 'log';
     state.inspectingLogId = logId;
+    state.inspectingExitId = null;
     const hasIn = Boolean(log.check_in_selfie_url);
     const hasOut = Boolean(log.check_out_selfie_url);
     state.inspectKind = preferredKind === 'out' && hasOut ? 'out' : hasIn ? 'in' : 'out';
@@ -3808,15 +3975,69 @@
     openModal('selfieInspectModal');
   }
 
+  function openExitSelfieInspectModal(exitId, preferredKind = 'in') {
+    const ex = state.shiftExits.find((x) => x.id === exitId);
+    if (!ex) return;
+
+    state.inspectTargetType = 'exit';
+    state.inspectingExitId = exitId;
+    state.inspectingLogId = null;
+    const hasIn = Boolean(ex.exit_selfie_url);
+    const hasOut = Boolean(ex.return_selfie_url);
+    if (!hasIn && !hasOut) return;
+    state.inspectKind = preferredKind === 'out' && hasOut ? 'out' : hasIn ? 'in' : 'out';
+
+    $('inspectKindTabs').hidden = !(hasIn && hasOut);
+    renderSelfieInspectContent();
+
+    const isAdmin = state.me && state.me.role === 'admin' && !state.viewAsEmployee;
+    $('inspectAdminControls').hidden = !isAdmin;
+    $('inspectModalFooter').hidden = !isAdmin;
+    $('rejectReasonInput').value = ex.rejection_reason || '';
+
+    openModal('selfieInspectModal');
+  }
+
   function renderSelfieInspectContent() {
-    const log = state.logs.find((l) => l.id === state.inspectingLogId);
-    if (!log) return;
-    const u = state.users.find((x) => x.id === log.user_id) || state.me;
-    const isOut = state.inspectKind === 'out';
+    const isExit = state.inspectTargetType === 'exit';
+    const tabIn = document.querySelector('#inspectKindTabs [data-inspect-kind="in"]');
+    const tabOut = document.querySelector('#inspectKindTabs [data-inspect-kind="out"]');
+    if (tabIn) tabIn.textContent = isExit ? 'Chiqish selfisi' : 'Kelish selfisi';
+    if (tabOut) tabOut.textContent = isExit ? 'Qaytish selfisi' : 'Ketish selfisi';
 
     document.querySelectorAll('#inspectKindTabs .seg-btn').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.inspectKind === state.inspectKind);
     });
+
+    if (isExit) {
+      const ex = state.shiftExits.find((x) => x.id === state.inspectingExitId);
+      if (!ex) return;
+      const u = state.users.find((x) => x.id === ex.user_id) || state.me;
+      const isReturn = state.inspectKind === 'out';
+
+      $('selfieInspectTitle').textContent = `${u ? u.full_name : 'Xodim'} — ${isReturn ? 'Qaytish' : 'Chiqish'} selfisi`;
+      $('inspectSelfieImg').src = isReturn ? ex.return_selfie_url : ex.exit_selfie_url;
+
+      const time = isReturn ? ex.return_time : ex.exit_time;
+      const dist = isReturn ? ex.return_distance_meters : ex.exit_distance_meters;
+      const lat = isReturn ? ex.return_lat : ex.exit_lat;
+      const lng = isReturn ? ex.return_lng : ex.exit_lng;
+
+      $('inspectMetaContent').innerHTML = `
+        <div class="badge-row">
+          <span class="badge badge-neutral tabular">${escapeHtml(formatDateShortUz(ex.work_date))} • ${escapeHtml(time || '—')}</span>
+          ${renderVerificationBadgeHtml(ex.status)}
+          ${renderDistanceBadgeHtml(dist, lat, lng)}
+          ${ex.reason ? `<span class="badge badge-blue">${escapeHtml(ex.reason)}</span>` : ''}
+        </div>
+      `;
+      return;
+    }
+
+    const log = state.logs.find((l) => l.id === state.inspectingLogId);
+    if (!log) return;
+    const u = state.users.find((x) => x.id === log.user_id) || state.me;
+    const isOut = state.inspectKind === 'out';
 
     $('selfieInspectTitle').textContent = `${u ? u.full_name : 'Xodim'} — ${isOut ? 'Ketish' : 'Kelish'} selfisi`;
     $('inspectSelfieImg').src = isOut ? log.check_out_selfie_url : log.check_in_selfie_url;
@@ -4311,12 +4532,35 @@
         return;
       }
 
+      const exitSelfieBtn = e.target.closest('[data-open-exit-selfie]');
+      if (exitSelfieBtn) {
+        openExitSelfieInspectModal(exitSelfieBtn.dataset.openExitSelfie, exitSelfieBtn.dataset.selfieKind || 'in');
+        return;
+      }
+
       const quickVerifyBtn = e.target.closest('[data-quick-verify]');
       if (quickVerifyBtn) {
         try {
           await state.adapter.verifySelfie(state.sessionToken, quickVerifyBtn.dataset.logId, quickVerifyBtn.dataset.quickVerify, '');
           await refreshWorkspaceData();
           showToast('Selfi tasdiqlandi!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Xatolik', 'error');
+        }
+        return;
+      }
+
+      const quickVerifyExitBtn = e.target.closest('[data-quick-verify-exit]');
+      if (quickVerifyExitBtn) {
+        try {
+          await state.adapter.verifyExitSelfie(
+            state.sessionToken,
+            quickVerifyExitBtn.dataset.exitId,
+            quickVerifyExitBtn.dataset.quickVerifyExit,
+            ''
+          );
+          await refreshWorkspaceData();
+          showToast('Chiqish/qaytish selfisi tasdiqlandi!', 'success');
         } catch (err) {
           showToast(err.message || 'Xatolik', 'error');
         }
@@ -4716,31 +4960,20 @@
       }
     });
 
-    // Employee Mid-Shift Exits
-    $('empStartExitBtn').addEventListener('click', async () => {
+    // Employee Mid-Shift Exits (Jonli old kamera selfi bilan tasdiqlash)
+    $('empStartExitBtn').addEventListener('click', () => {
       const reason = $('empExitReasonInput').value.trim();
       if (reason.length < 2) {
-        showToast('Chiqish sababini kiriting', 'error');
+        $('empExitReasonInput').focus();
+        showToast('Avval chiqish sababini kiriting, so\'ng selfi oling', 'error');
         return;
       }
-      try {
-        await state.adapter.employeeLogExit(state.sessionToken, { action: 'start_exit', reason });
-        $('empExitReasonInput').value = '';
-        await refreshWorkspaceData();
-        showToast('Vaqtincha chiqish qayd etildi', 'success');
-      } catch (err) {
-        showToast(err.message || 'Xatolik', 'error');
-      }
+      state.pendingExitReason = reason;
+      openLiveCameraModal('start_exit');
     });
 
-    $('empEndExitBtn').addEventListener('click', async () => {
-      try {
-        await state.adapter.employeeLogExit(state.sessionToken, { action: 'end_exit' });
-        await refreshWorkspaceData();
-        showToast('Qaytganingiz qayd etildi!', 'success');
-      } catch (err) {
-        showToast(err.message || 'Xatolik', 'error');
-      }
+    $('empEndExitBtn').addEventListener('click', () => {
+      openLiveCameraModal('end_exit');
     });
 
     // Employee Payroll Period Selector
@@ -5053,7 +5286,11 @@
 
     $('approveSelfieBtn').addEventListener('click', async () => {
       try {
-        await state.adapter.verifySelfie(state.sessionToken, state.inspectingLogId, 'approved', '');
+        if (state.inspectTargetType === 'exit') {
+          await state.adapter.verifyExitSelfie(state.sessionToken, state.inspectingExitId, 'approved', '');
+        } else {
+          await state.adapter.verifySelfie(state.sessionToken, state.inspectingLogId, 'approved', '');
+        }
         closeModal('selfieInspectModal');
         await refreshWorkspaceData();
         showToast('Selfi tasdiqlandi!', 'success');
@@ -5063,13 +5300,13 @@
     });
 
     $('rejectSelfieBtn').addEventListener('click', async () => {
+      const reason = $('rejectReasonInput').value.trim();
       try {
-        await state.adapter.verifySelfie(
-          state.sessionToken,
-          state.inspectingLogId,
-          'rejected',
-          $('rejectReasonInput').value.trim()
-        );
+        if (state.inspectTargetType === 'exit') {
+          await state.adapter.verifyExitSelfie(state.sessionToken, state.inspectingExitId, 'rejected', reason);
+        } else {
+          await state.adapter.verifySelfie(state.sessionToken, state.inspectingLogId, 'rejected', reason);
+        }
         closeModal('selfieInspectModal');
         await refreshWorkspaceData();
         showToast('Selfi rad etildi', 'info');
