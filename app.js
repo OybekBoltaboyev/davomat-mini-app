@@ -35,6 +35,8 @@
     CUSTOM_SUPABASE: 'davomat_v3_custom_supabase',
     THEME: 'davomat_v3_theme',
     DEMO_DB: 'davomat_v4_3_demo_db',
+    CAMERA_GRANTED: 'davomat_v4_camera_granted',
+    CAMERA_DEVICE_ID: 'davomat_v4_camera_device_id',
   };
 
   const DEFAULT_SETTINGS = {
@@ -589,6 +591,18 @@
           state.tgLocationReady = true;
         });
       }
+      if (tg.DeviceStorage && typeof tg.DeviceStorage.getItem === 'function') {
+        tg.DeviceStorage.getItem(STORAGE_KEYS.CAMERA_DEVICE_ID, (_err, val) => {
+          if (val && !localStorage.getItem(STORAGE_KEYS.CAMERA_DEVICE_ID)) {
+            localStorage.setItem(STORAGE_KEYS.CAMERA_DEVICE_ID, String(val));
+          }
+        });
+        tg.DeviceStorage.getItem(STORAGE_KEYS.CAMERA_GRANTED, (_err, val) => {
+          if (val === '1') {
+            localStorage.setItem(STORAGE_KEYS.CAMERA_GRANTED, '1');
+          }
+        });
+      }
     } catch (_) {}
 
     state.tgInitData = String(tg.initData || '').trim();
@@ -607,6 +621,14 @@
       tg.onEvent('themeChanged', () => {
         if ((localStorage.getItem(STORAGE_KEYS.THEME) || 'light') === 'auto') {
           applyTheme('auto');
+        }
+      });
+      tg.onEvent('deactivated', () => {
+        hibernateCameraStream();
+      });
+      tg.onEvent('activated', () => {
+        if ($('cameraCaptureModal') && !$('cameraCaptureModal').hidden && state.cameraAction) {
+          openLiveCameraModal(state.cameraAction);
         }
       });
     }
@@ -2536,19 +2558,19 @@
   // 8. JONLI OLD KAMERA VA SELFI TASDIQLASH OYNASI
   // ==========================================================================
 
-  function stopCameraStream() {
+  function hibernateCameraStream() {
     if (state.cameraStream) {
       try {
-        state.cameraStream.getTracks().forEach((t) => t.stop());
+        state.cameraStream.getVideoTracks().forEach((t) => {
+          t.enabled = false;
+        });
       } catch (_) {}
-      state.cameraStream = null;
     }
     const video = $('cameraVideo');
     if (video) {
       try {
         video.pause();
       } catch (_) {}
-      video.srcObject = null;
     }
     const livePill = $('cameraLivePill');
     if (livePill) livePill.hidden = true;
@@ -2556,6 +2578,56 @@
     if (captureBtn) {
       captureBtn.disabled = true;
       captureBtn.textContent = 'Suratga olish';
+    }
+  }
+
+  function stopCameraStream() {
+    if (state.cameraStream) {
+      try {
+        state.cameraStream.getTracks().forEach((t) => t.stop());
+      } catch (_) {}
+      state.cameraStream = null;
+    }
+    hibernateCameraStream();
+    const video = $('cameraVideo');
+    if (video) video.srcObject = null;
+  }
+
+  function persistCameraStorageValue(key, val) {
+    try {
+      if (val) localStorage.setItem(key, val);
+      else localStorage.removeItem(key);
+    } catch (_) {}
+    try {
+      const ds = state.tgWebApp && state.tgWebApp.DeviceStorage ? state.tgWebApp.DeviceStorage : null;
+      if (ds && typeof ds.setItem === 'function' && val) {
+        ds.setItem(key, val, () => {});
+      }
+    } catch (_) {}
+  }
+
+  function rememberCameraGrant(stream) {
+    persistCameraStorageValue(STORAGE_KEYS.CAMERA_GRANTED, '1');
+    try {
+      const track = stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+      const settings = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+      if (settings && settings.deviceId) {
+        persistCameraStorageValue(STORAGE_KEYS.CAMERA_DEVICE_ID, String(settings.deviceId));
+        return;
+      }
+    } catch (_) {}
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const videos = (devices || []).filter((d) => d.kind === 'videoinput' && d.deviceId);
+          const front =
+            videos.find((d) => /front|user|selfie|old/i.test(d.label || '')) || videos[0] || null;
+          if (front && front.deviceId) {
+            persistCameraStorageValue(STORAGE_KEYS.CAMERA_DEVICE_ID, String(front.deviceId));
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -2609,6 +2681,11 @@
     $('cameraCaptureBtn').textContent = 'Suratga olish';
 
     if (hasActiveCameraStream()) {
+      try {
+        state.cameraStream.getVideoTracks().forEach((t) => {
+          t.enabled = true;
+        });
+      } catch (_) {}
       const video = $('cameraVideo');
       $('cameraOverlayState').hidden = true;
       $('cameraLivePill').hidden = false;
@@ -2641,18 +2718,32 @@
 
     try {
       let stream = null;
-      const attempts = [
+      const savedDeviceId = localStorage.getItem(STORAGE_KEYS.CAMERA_DEVICE_ID) || '';
+      const attempts = [];
+      if (savedDeviceId) {
+        attempts.push({
+          video: {
+            deviceId: { ideal: savedDeviceId },
+            facingMode: 'user',
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+      }
+      attempts.push(
         { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
         { video: { facingMode: 'user' }, audio: false },
-        { video: true, audio: false },
-      ];
+        { video: true, audio: false }
+      );
+
       let lastErr = null;
       for (const constraints of attempts) {
         try {
           stream = await withTimeout(
             navigator.mediaDevices.getUserMedia(constraints),
             10000,
-            'Kamera javob bermadi (vaqt tugadi). Telefon sozlamalarida Telegram ilovasiga Kamera ruxsati berilganini tekshiring.'
+            'Kamera javob bermadi (vaqt tugadi). Telefon sozlamalarida Telegram uchun Kamera ruxsatini "Ilovadan foydalanilganda" (Doimiy) deb belgilang.'
           );
           break;
         } catch (err) {
@@ -2669,12 +2760,14 @@
       }
       if (!stream) throw lastErr || new Error('Kamerani ochib bo\'lmadi.');
 
+      state.cameraStream = stream;
+      rememberCameraGrant(stream);
+
       if ($('cameraCaptureModal').hidden) {
-        stream.getTracks().forEach((t) => t.stop());
+        hibernateCameraStream();
         return;
       }
 
-      state.cameraStream = stream;
       const video = $('cameraVideo');
       video.muted = true;
       video.playsInline = true;
@@ -2697,7 +2790,7 @@
       }
 
       if ($('cameraCaptureModal').hidden) {
-        stopCameraStream();
+        hibernateCameraStream();
         return;
       }
 
@@ -2711,7 +2804,8 @@
       $('cameraOverlayState').hidden = true;
       let msg = 'Kamerani ochib bo\'lmadi. Qayta urinib ko\'ring.';
       if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
-        msg = 'Kameraga ruxsat berilmadi. Telefon sozlamalaridan Telegram uchun kameraga ruxsat bering.';
+        msg =
+          'Kameraga ruxsat berilmadi. Telefon Sozlamalari → Ilovalar → Telegram → Ruxsatlar → Kamera bo\'limidan "Ilovadan foydalanilganda" (Doimiy) bandini yoqing.';
       } else if (err && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
         msg = 'Qurilmada kamera topilmadi.';
       } else if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
@@ -3812,7 +3906,7 @@
 
   function closeModal(id) {
     if (id === 'cameraCaptureModal' || id === 'selfieSubmitModal') {
-      stopCameraStream();
+      hibernateCameraStream();
     }
     if (id === 'empDetailModal') {
       state.inspectingEmployeeId = null;
@@ -4955,8 +5049,10 @@
     $('confirmSelfieSubmitBtn').addEventListener('click', confirmSelfieSubmission);
     window.addEventListener('pagehide', stopCameraStream);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && (!$('cameraCaptureModal').hidden || !$('selfieSubmitModal').hidden)) {
-        stopCameraStream();
+      if (document.hidden) {
+        hibernateCameraStream();
+      } else if (!$('cameraCaptureModal').hidden && state.cameraAction) {
+        openLiveCameraModal(state.cameraAction);
       }
     });
 
@@ -5633,6 +5729,7 @@
 
     $('logoutBtn').addEventListener('click', async () => {
       stopRealtimeSync();
+      stopCameraStream();
       try {
         if (state.adapter && state.sessionToken) {
           await state.adapter.logout(state.sessionToken);
