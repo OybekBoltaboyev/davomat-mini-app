@@ -22,7 +22,7 @@ const STATIC_ASSETS = [
 ];
 
 // 1. Verify all required files exist
-for (const rel of [...STATIC_ASSETS, 'api/config.js', 'api/health.js', 'supabase/schema.sql']) {
+for (const rel of [...STATIC_ASSETS, 'api/config.js', 'api/health.js', 'api/telegram-webhook.js', 'supabase/schema.sql']) {
   const full = path.join(rootDir, rel);
   assert.ok(fs.existsSync(full), `Missing required project file: ${rel}`);
 }

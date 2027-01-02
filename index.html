@@ -635,6 +635,17 @@
             <div class="hr-grid" id="empHrProfileGrid"></div>
           </div>
 
+          <div class="card" id="empReminderInfoCard">
+            <div class="flex-between mb-xs">
+              <h3 class="section-title">Kunlik Telegram eslatmalar</h3>
+              <span class="badge badge-green" id="empReminderBadge">Faol</span>
+            </div>
+            <p class="section-desc mb-sm" id="empReminderScheduleText">
+              Bot har kuni ishga kelish va ketish vaqtida shaxsiy eslatma yuboradi. Eslatmalar yetib kelishi uchun botga kamida bir marta <strong>Start</strong> bosgan bo'lishingiz kerak.
+            </p>
+            <button type="button" class="btn btn-soft btn-sm btn-block" id="empOpenBotChatBtn">🔔 @Qrupni_davomat_bot ni ochish</button>
+          </div>
+
           <div class="card" id="empAuditCard">
             <h3 class="section-title mb-xs">Profil va davomat o'zgarishlari tarixi</h3>
             <p class="section-desc mb-sm">Administrator kiritgan tuzatishlar shaffof qayd etiladi.</p>
@@ -891,8 +902,128 @@
           <div class="stack-list" id="auditListWrap" hidden></div>
         </section>
 
-        <!-- 2E. Tizim Sozlamalari (Standart stavka, GPS, Telegram Auth, Zaxira) -->
+        <!-- 2E. Tizim Sozlamalari (Kunlik Bot Eslatmalari, Standart stavka, GPS, Telegram Auth, Zaxira) -->
         <section class="tab-panel" id="panelSettings" aria-label="Tizim sozlamalari">
+          <div class="card" id="adminRemindersCard">
+            <div class="flex-between mb-xs">
+              <div>
+                <h2 class="section-title">Telegram Bot kunlik eslatmalari</h2>
+                <p class="section-desc mb-0" id="reminderBotMetaText">@Qrupni_davomat_bot • Asia/Tashkent (24 soatlik)</p>
+              </div>
+              <span class="badge badge-green" id="reminderStatusBadge">Faol</span>
+            </div>
+
+            <div class="reminder-stat-bar mb-sm" id="reminderStatsBar">
+              <span id="reminderStatsSummary">Ulangan xodimlar tekshirilmoqda...</span>
+              <button type="button" class="text-btn" id="syncReminderToScheduleBtn">Ish vaqtiga moslash</button>
+            </div>
+
+            <label class="switch-row mb-sm" for="remindersEnabledToggle">
+              <span class="switch-label-wrap">
+                <span class="switch-title">Har kuni keldi-ketdini avtomatik eslatib turish</span>
+                <span class="switch-sub">Kelish eslatmasi hali kelmaganlarga, ketish eslatmasi esa smenasi ochiq xodimlarga yuboriladi.</span>
+              </span>
+              <input type="checkbox" id="remindersEnabledToggle" class="switch-input" checked>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+
+            <div class="grid-2">
+              <div class="field-group">
+                <label for="reminderCheckinInput" class="field-label">Kelish eslatmasi (24s)</label>
+                <div class="time-24h-wrap">
+                  <input type="text" id="reminderCheckinInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="08:50" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="08:50" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="reminderCheckinInput" title="24 soatlik vaqt tanlash" aria-label="Kelish eslatmasi vaqtini tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
+                <p class="field-hint">Ish boshlanishidan oldin / boshida</p>
+              </div>
+
+              <div class="field-group">
+                <label for="reminderCheckoutInput" class="field-label">Ketish eslatmasi (24s)</label>
+                <div class="time-24h-wrap">
+                  <input type="text" id="reminderCheckoutInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="18:00" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="18:00" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="reminderCheckoutInput" title="24 soatlik vaqt tanlash" aria-label="Ketish eslatmasi vaqtini tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
+                <p class="field-hint">Ish tugaganda (ochiq smenalarga)</p>
+              </div>
+
+              <div class="field-group">
+                <div class="flex-between">
+                  <label for="reminderLateCheckinInput" class="field-label">Kechikkanlarga qayta (24s)</label>
+                  <input type="checkbox" id="reminderLateEnabledToggle" checked title="Kechikkanlarga qayta eslatmani yoqish" aria-label="Kechikkanlarga qayta eslatish">
+                </div>
+                <div class="time-24h-wrap">
+                  <input type="text" id="reminderLateCheckinInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="09:15" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="09:15" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="reminderLateCheckinInput" title="24 soatlik vaqt tanlash" aria-label="Qayta kelish eslatmasi vaqtini tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
+                <p class="field-hint">Hali ham kelish qayd etilmasa</p>
+              </div>
+
+              <div class="field-group">
+                <div class="flex-between">
+                  <label for="reminderUnclosedInput" class="field-label">Ochiq qolgan smena (24s)</label>
+                  <input type="checkbox" id="reminderUnclosedEnabledToggle" checked title="Yopilmagan smena ogohlantirishini yoqish" aria-label="Ochiq qolgan smena eslatmasi">
+                </div>
+                <div class="time-24h-wrap">
+                  <input type="text" id="reminderUnclosedInput" class="form-input tabular" inputmode="numeric" maxlength="5" placeholder="20:30" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$" autocomplete="off" spellcheck="false" value="20:30" data-time-24h>
+                  <button type="button" class="time-24h-btn" data-open-time-picker="reminderUnclosedInput" title="24 soatlik vaqt tanlash" aria-label="Ochiq smena ogohlantirish vaqtini tanlash">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 7v5l3 2"></path>
+                    </svg>
+                  </button>
+                </div>
+                <p class="field-hint">Kechki yakuniy eslatma</p>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Eslatma yuboriladigan kunlar</span>
+              <div class="weekday-pills" id="reminderDaysWrap" role="group" aria-label="Hafta kunlari">
+                <button type="button" class="weekday-pill is-active" data-reminder-day="1">Du</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="2">Se</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="3">Ch</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="4">Pa</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="5">Ju</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="6">Sh</button>
+                <button type="button" class="weekday-pill is-active" data-reminder-day="7">Ya</button>
+              </div>
+            </div>
+
+            <label class="switch-row mb-sm" for="reminderIncludeAdminsToggle">
+              <span class="switch-label-wrap">
+                <span class="switch-title">Administratorlarga ham kelish eslatmasini yuborish</span>
+                <span class="switch-sub">Ochiq qolgan smena bo'lsa adminlarga ham ketish eslatmasi avtomatik boradi.</span>
+              </span>
+              <input type="checkbox" id="reminderIncludeAdminsToggle" class="switch-input">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+
+            <button type="button" class="btn btn-primary btn-block" id="saveReminderSettingsBtn">Eslatma sozlamalarini saqlash</button>
+
+            <div class="reminder-quick-actions mt-sm">
+              <button type="button" class="btn btn-secondary btn-xs" id="testSelfReminderBtn">🧪 O'zimga sinov xabar</button>
+              <button type="button" class="btn btn-soft btn-xs" id="sendMissingCheckinBtn">📢 Kelmaganlarga eslatish</button>
+              <button type="button" class="btn btn-soft btn-xs" id="sendOpenCheckoutBtn">📢 Smenasi ochiqlarga eslatish</button>
+            </div>
+
+            <div class="reminder-logs-box mt-sm" id="reminderRecentLogsWrap" hidden></div>
+          </div>
+
           <div class="card">
             <h2 class="section-title mb-xs">Standart ish me'yori va stavkalar</h2>
             <p class="section-desc mb-sm">Yangi xodim qo'shilganda avtomatik qo'llanadigan boshlang'ich qiymatlar.</p>

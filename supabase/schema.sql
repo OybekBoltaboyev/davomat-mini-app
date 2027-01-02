@@ -13,23 +13,34 @@
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS pg_net WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog;
 
 -- ============================================================================
 -- 1. SAQLANUVCHI KONFIGURATSIYA VA FOYDALANUVCHI JADVALLARI (Auth + HR)
 -- ============================================================================
 
--- 1.1. Maxfiy kalitlar (Telegram Bot Token)
+-- 1.1. Maxfiy kalitlar (Telegram Bot Token va Webhook siri)
 CREATE TABLE IF NOT EXISTS public.app_secrets (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   telegram_bot_token text NOT NULL DEFAULT '',
+  telegram_bot_username text NOT NULL DEFAULT 'Qrupni_davomat_bot',
+  telegram_webhook_secret text NOT NULL DEFAULT '',
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
-INSERT INTO public.app_secrets (id, telegram_bot_token)
-VALUES (1, '')
+ALTER TABLE public.app_secrets ADD COLUMN IF NOT EXISTS telegram_bot_username text NOT NULL DEFAULT 'Qrupni_davomat_bot';
+ALTER TABLE public.app_secrets ADD COLUMN IF NOT EXISTS telegram_webhook_secret text NOT NULL DEFAULT '';
+
+INSERT INTO public.app_secrets (id, telegram_bot_token, telegram_bot_username, telegram_webhook_secret)
+VALUES (1, '', 'Qrupni_davomat_bot', encode(extensions.gen_random_bytes(32), 'hex'))
 ON CONFLICT (id) DO NOTHING;
 
--- 1.2. Tizim va ishxona sozlamalari
+UPDATE public.app_secrets
+SET telegram_webhook_secret = encode(extensions.gen_random_bytes(32), 'hex')
+WHERE id = 1 AND length(trim(coalesce(telegram_webhook_secret, ''))) < 32;
+
+-- 1.2. Tizim, ishxona va kunlik Telegram eslatmalar sozlamalari
 CREATE TABLE IF NOT EXISTS public.settings (
   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   work_start text NOT NULL DEFAULT '09:00',
@@ -46,6 +57,16 @@ CREATE TABLE IF NOT EXISTS public.settings (
   default_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00 CHECK (default_daily_hours > 0 AND default_daily_hours <= 24),
   default_overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00 CHECK (default_overtime_multiplier >= 0 AND default_overtime_multiplier <= 5),
   max_shift_hours numeric(4,2) NOT NULL DEFAULT 14.00 CHECK (max_shift_hours >= 1 AND max_shift_hours <= 24),
+  reminders_enabled boolean NOT NULL DEFAULT true,
+  reminder_checkin_time text NOT NULL DEFAULT '08:50',
+  reminder_late_checkin_enabled boolean NOT NULL DEFAULT true,
+  reminder_late_checkin_time text NOT NULL DEFAULT '09:15',
+  reminder_checkout_time text NOT NULL DEFAULT '18:00',
+  reminder_unclosed_enabled boolean NOT NULL DEFAULT true,
+  reminder_unclosed_time text NOT NULL DEFAULT '20:30',
+  reminder_days integer[] NOT NULL DEFAULT '{1,2,3,4,5,6,7}'::integer[],
+  reminder_include_admins boolean NOT NULL DEFAULT false,
+  webapp_url text NOT NULL DEFAULT 'https://davomat-mini-app-davomat-mini-app.vercel.app',
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -53,6 +74,16 @@ ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_hourly_rate_uzs big
 ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_daily_hours numeric(4,2) NOT NULL DEFAULT 9.00;
 ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS default_overtime_multiplier numeric(4,2) NOT NULL DEFAULT 1.00;
 ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS max_shift_hours numeric(4,2) NOT NULL DEFAULT 14.00;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminders_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_checkin_time text NOT NULL DEFAULT '08:50';
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_late_checkin_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_late_checkin_time text NOT NULL DEFAULT '09:15';
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_checkout_time text NOT NULL DEFAULT '18:00';
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_unclosed_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_unclosed_time text NOT NULL DEFAULT '20:30';
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_days integer[] NOT NULL DEFAULT '{1,2,3,4,5,6,7}'::integer[];
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS reminder_include_admins boolean NOT NULL DEFAULT false;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS webapp_url text NOT NULL DEFAULT 'https://davomat-mini-app-davomat-mini-app.vercel.app';
 
 INSERT INTO public.settings (
   id, work_start, work_end, timezone, office_name, office_lat, office_lng,
@@ -354,6 +385,36 @@ CREATE TABLE public.realtime_events (
 
 CREATE INDEX idx_realtime_events_created ON public.realtime_events (created_at DESC);
 
+-- 2.8. Telegram bot kunlik eslatmalar jurnali (deduplikatsiya va yetkazish holati)
+CREATE TABLE IF NOT EXISTS public.telegram_reminder_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid REFERENCES public.users(id) ON DELETE CASCADE,
+  telegram_id bigint NOT NULL,
+  work_date date NOT NULL,
+  reminder_kind text NOT NULL
+    CHECK (reminder_kind IN ('checkin', 'late_checkin', 'checkout', 'unclosed', 'admin_test', 'bot_reply')),
+  scheduled_time text NOT NULL DEFAULT '',
+  pg_net_request_id bigint,
+  delivery_status text NOT NULL DEFAULT 'queued'
+    CHECK (delivery_status IN ('queued', 'sent', 'failed')),
+  error_detail text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_telegram_reminder_daily
+  ON public.telegram_reminder_logs (user_id, work_date, reminder_kind)
+  WHERE reminder_kind IN ('checkin', 'late_checkin', 'checkout', 'unclosed');
+
+CREATE INDEX IF NOT EXISTS idx_telegram_reminder_work_date
+  ON public.telegram_reminder_logs (work_date DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_reminder_queued
+  ON public.telegram_reminder_logs (pg_net_request_id)
+  WHERE delivery_status = 'queued' AND pg_net_request_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_telegram_reminder_user_id
+  ON public.telegram_reminder_logs (user_id);
+
 -- ============================================================================
 -- 3. QAT'IY RLS SIYOSATLARI VA SUPABASE REALTIME PUBLICATION
 -- ============================================================================
@@ -369,6 +430,7 @@ ALTER TABLE public.task_rewards ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payroll_adjustments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.realtime_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.telegram_reminder_logs ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE
   public.app_secrets,
@@ -381,7 +443,8 @@ REVOKE ALL ON TABLE
   public.task_rewards,
   public.payroll_adjustments,
   public.audit_logs,
-  public.realtime_events
+  public.realtime_events,
+  public.telegram_reminder_logs
 FROM PUBLIC, anon, authenticated;
 
 -- Barcha ichki jadvallarga to'g'ridan-to'g'ri PostgREST kirishini yopuvchi aniq RLS siyosatlar
@@ -414,6 +477,9 @@ CREATE POLICY deny_direct_payroll_adjustments ON public.payroll_adjustments FOR 
 
 DROP POLICY IF EXISTS deny_direct_audit_logs ON public.audit_logs;
 CREATE POLICY deny_direct_audit_logs ON public.audit_logs FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS deny_direct_telegram_reminder_logs ON public.telegram_reminder_logs;
+CREATE POLICY deny_direct_telegram_reminder_logs ON public.telegram_reminder_logs FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
 
 -- Realtime signal jadvali uchun faqat o'qish ruxsati (yozish faqat ichki trigger orqali)
 GRANT SELECT ON TABLE public.realtime_events TO anon, authenticated;
@@ -1867,6 +1933,7 @@ DECLARE
   v_me public.users%ROWTYPE;
   v_settings public.settings%ROWTYPE;
   v_bot_configured boolean;
+  v_bot_username text;
   v_today date;
   v_max_min integer;
   v_users jsonb;
@@ -1877,10 +1944,15 @@ DECLARE
   v_periods jsonb;
   v_audits jsonb;
   v_settings_json jsonb;
+  v_reminder_stats jsonb := NULL;
+  v_cron_active boolean := false;
 BEGIN
   v_me := public.require_session_user(p_session_token, false);
   SELECT * INTO v_settings FROM public.settings WHERE id = 1;
-  SELECT (trim(coalesce(telegram_bot_token, '')) <> '') INTO v_bot_configured
+  SELECT
+    (trim(coalesce(telegram_bot_token, '')) <> ''),
+    coalesce(nullif(trim(telegram_bot_username), ''), 'Qrupni_davomat_bot')
+  INTO v_bot_configured, v_bot_username
   FROM public.app_secrets WHERE id = 1;
 
   v_today := (now() AT TIME ZONE coalesce(nullif(v_settings.timezone, ''), 'Asia/Tashkent'))::date;
@@ -1895,7 +1967,64 @@ BEGIN
     AND (extract(epoch FROM (now() - check_in_at)) / 60.0) > v_max_min;
 
   IF v_me.role = 'admin' THEN
+    PERFORM public.reconcile_telegram_reminder_statuses();
     v_settings_json := to_jsonb(v_settings);
+
+    BEGIN
+      SELECT EXISTS (
+        SELECT 1 FROM cron.job
+        WHERE jobname = 'davomat_daily_telegram_reminders' AND active = true
+      ) INTO v_cron_active;
+    EXCEPTION WHEN OTHERS THEN
+      v_cron_active := false;
+    END;
+
+    SELECT jsonb_build_object(
+      'cron_active', v_cron_active,
+      'bot_username', v_bot_username,
+      'today_sent', (
+        SELECT count(*) FROM public.telegram_reminder_logs
+        WHERE work_date = v_today AND delivery_status = 'sent' AND reminder_kind <> 'bot_reply'
+      ),
+      'today_queued', (
+        SELECT count(*) FROM public.telegram_reminder_logs
+        WHERE work_date = v_today AND delivery_status = 'queued' AND reminder_kind <> 'bot_reply'
+      ),
+      'today_failed', (
+        SELECT count(*) FROM public.telegram_reminder_logs
+        WHERE work_date = v_today AND delivery_status = 'failed' AND reminder_kind <> 'bot_reply'
+      ),
+      'linked_recipients', (
+        SELECT count(*) FROM public.users
+        WHERE is_active = true AND employment_status = 'active' AND is_approved = true
+          AND telegram_id IS NOT NULL
+          AND (v_settings.reminder_include_admins OR role = 'employee')
+      ),
+      'unlinked_recipients', (
+        SELECT count(*) FROM public.users
+        WHERE is_active = true AND employment_status = 'active' AND is_approved = true
+          AND telegram_id IS NULL
+          AND (v_settings.reminder_include_admins OR role = 'employee')
+      ),
+      'recent_logs', coalesce((
+        SELECT jsonb_agg(row_to_json(sub))
+        FROM (
+          SELECT
+            rl.id,
+            coalesce(u.full_name, 'ID: ' || rl.telegram_id::text) AS full_name,
+            rl.reminder_kind,
+            rl.scheduled_time,
+            rl.delivery_status,
+            rl.error_detail,
+            rl.created_at
+          FROM public.telegram_reminder_logs rl
+          LEFT JOIN public.users u ON u.id = rl.user_id
+          WHERE rl.reminder_kind <> 'bot_reply'
+          ORDER BY rl.created_at DESC
+          LIMIT 15
+        ) sub
+      ), '[]'::jsonb)
+    ) INTO v_reminder_stats;
 
     SELECT coalesce(
       jsonb_agg(
@@ -2055,6 +2184,8 @@ BEGIN
     'version', '4.0.0',
     'server_now', public.get_server_now(),
     'bot_token_configured', v_bot_configured,
+    'bot_username', v_bot_username,
+    'reminder_stats', v_reminder_stats,
     'settings', v_settings_json,
     'me', public.sanitize_user_json(v_me, v_me.role = 'admin'),
     'users', v_users,
@@ -2424,18 +2555,51 @@ DECLARE
   v_cur public.settings%ROWTYPE;
   v_new_token text;
   v_admin_ids bigint[];
+  v_days integer[];
   v_bot_configured boolean;
+  v_old_start_min integer;
+  v_new_start_min integer;
+  v_old_end_min integer;
+  v_new_end_min integer;
+  v_delta integer;
+  v_need_webhook_sync boolean := false;
 BEGIN
   v_admin := public.require_session_user(p_session_token, true);
   SELECT * INTO v_old FROM public.settings WHERE id = 1;
   v_cur := v_old;
 
   IF p_patch ? 'work_start' AND public.parse_hhmm_minutes(p_patch->>'work_start', NULL) IS NOT NULL THEN
+    v_old_start_min := public.parse_hhmm_minutes(v_old.work_start, 540);
     v_cur.work_start := trim(p_patch->>'work_start');
+    v_new_start_min := public.parse_hhmm_minutes(v_cur.work_start, 540);
+    v_delta := v_new_start_min - v_old_start_min;
+    IF v_delta <> 0 AND NOT (p_patch ? 'reminder_checkin_time') THEN
+      v_cur.reminder_checkin_time := public.format_minutes_hhmm(
+        public.parse_hhmm_minutes(v_cur.reminder_checkin_time, v_old_start_min - 10) + v_delta
+      );
+    END IF;
+    IF v_delta <> 0 AND NOT (p_patch ? 'reminder_late_checkin_time') THEN
+      v_cur.reminder_late_checkin_time := public.format_minutes_hhmm(
+        public.parse_hhmm_minutes(v_cur.reminder_late_checkin_time, v_old_start_min + 15) + v_delta
+      );
+    END IF;
   END IF;
 
   IF p_patch ? 'work_end' AND public.parse_hhmm_minutes(p_patch->>'work_end', NULL) IS NOT NULL THEN
+    v_old_end_min := public.parse_hhmm_minutes(v_old.work_end, 1080);
     v_cur.work_end := trim(p_patch->>'work_end');
+    v_new_end_min := public.parse_hhmm_minutes(v_cur.work_end, 1080);
+    v_delta := v_new_end_min - v_old_end_min;
+    IF v_delta <> 0 AND NOT (p_patch ? 'reminder_checkout_time') THEN
+      v_cur.reminder_checkout_time := public.format_minutes_hhmm(
+        public.parse_hhmm_minutes(v_cur.reminder_checkout_time, v_old_end_min) + v_delta
+      );
+    END IF;
+    IF v_delta <> 0 AND NOT (p_patch ? 'reminder_unclosed_time') THEN
+      v_cur.reminder_unclosed_time := public.format_minutes_hhmm(
+        public.parse_hhmm_minutes(v_cur.reminder_unclosed_time, v_old_end_min + 150) + v_delta
+      );
+    END IF;
   END IF;
 
   IF p_patch ? 'timezone' AND trim(coalesce(p_patch->>'timezone', '')) <> '' THEN
@@ -2490,6 +2654,56 @@ BEGIN
     v_cur.admin_telegram_ids := v_admin_ids;
   END IF;
 
+  IF p_patch ? 'reminders_enabled' THEN
+    v_cur.reminders_enabled := coalesce((p_patch->>'reminders_enabled')::boolean, true);
+  END IF;
+
+  IF p_patch ? 'reminder_checkin_time' AND public.parse_hhmm_minutes(p_patch->>'reminder_checkin_time', NULL) IS NOT NULL THEN
+    v_cur.reminder_checkin_time := trim(p_patch->>'reminder_checkin_time');
+  END IF;
+
+  IF p_patch ? 'reminder_late_checkin_enabled' THEN
+    v_cur.reminder_late_checkin_enabled := coalesce((p_patch->>'reminder_late_checkin_enabled')::boolean, true);
+  END IF;
+
+  IF p_patch ? 'reminder_late_checkin_time' AND public.parse_hhmm_minutes(p_patch->>'reminder_late_checkin_time', NULL) IS NOT NULL THEN
+    v_cur.reminder_late_checkin_time := trim(p_patch->>'reminder_late_checkin_time');
+  END IF;
+
+  IF p_patch ? 'reminder_checkout_time' AND public.parse_hhmm_minutes(p_patch->>'reminder_checkout_time', NULL) IS NOT NULL THEN
+    v_cur.reminder_checkout_time := trim(p_patch->>'reminder_checkout_time');
+  END IF;
+
+  IF p_patch ? 'reminder_unclosed_enabled' THEN
+    v_cur.reminder_unclosed_enabled := coalesce((p_patch->>'reminder_unclosed_enabled')::boolean, true);
+  END IF;
+
+  IF p_patch ? 'reminder_unclosed_time' AND public.parse_hhmm_minutes(p_patch->>'reminder_unclosed_time', NULL) IS NOT NULL THEN
+    v_cur.reminder_unclosed_time := trim(p_patch->>'reminder_unclosed_time');
+  END IF;
+
+  IF p_patch ? 'reminder_include_admins' THEN
+    v_cur.reminder_include_admins := coalesce((p_patch->>'reminder_include_admins')::boolean, false);
+  END IF;
+
+  IF p_patch ? 'reminder_days' AND jsonb_typeof(p_patch->'reminder_days') = 'array' THEN
+    SELECT coalesce(array_agg(d ORDER BY d), '{}'::integer[])
+    INTO v_days
+    FROM (
+      SELECT DISTINCT (elem)::integer AS d
+      FROM jsonb_array_elements_text(p_patch->'reminder_days') AS elem
+      WHERE elem ~ '^[1-7]$'
+    ) sub;
+    v_cur.reminder_days := v_days;
+  END IF;
+
+  IF p_patch ? 'webapp_url' AND trim(coalesce(p_patch->>'webapp_url', '')) ~ '^https://.+' THEN
+    v_cur.webapp_url := rtrim(trim(p_patch->>'webapp_url'), '/');
+    IF v_cur.webapp_url IS DISTINCT FROM v_old.webapp_url THEN
+      v_need_webhook_sync := true;
+    END IF;
+  END IF;
+
   UPDATE public.settings
   SET work_start = v_cur.work_start,
       work_end = v_cur.work_end,
@@ -2504,6 +2718,16 @@ BEGIN
       default_hourly_rate_uzs = v_cur.default_hourly_rate_uzs,
       default_daily_hours = v_cur.default_daily_hours,
       default_overtime_multiplier = v_cur.default_overtime_multiplier,
+      reminders_enabled = v_cur.reminders_enabled,
+      reminder_checkin_time = v_cur.reminder_checkin_time,
+      reminder_late_checkin_enabled = v_cur.reminder_late_checkin_enabled,
+      reminder_late_checkin_time = v_cur.reminder_late_checkin_time,
+      reminder_checkout_time = v_cur.reminder_checkout_time,
+      reminder_unclosed_enabled = v_cur.reminder_unclosed_enabled,
+      reminder_unclosed_time = v_cur.reminder_unclosed_time,
+      reminder_days = v_cur.reminder_days,
+      reminder_include_admins = v_cur.reminder_include_admins,
+      webapp_url = v_cur.webapp_url,
       updated_at = now()
   WHERE id = 1
   RETURNING * INTO v_cur;
@@ -2514,6 +2738,13 @@ BEGIN
       RAISE EXCEPTION 'Telegram Bot Token formati noto''g''ri.';
     END IF;
     UPDATE public.app_secrets SET telegram_bot_token = v_new_token, updated_at = now() WHERE id = 1;
+    IF v_new_token <> '' THEN
+      v_need_webhook_sync := true;
+    END IF;
+  END IF;
+
+  IF v_need_webhook_sync THEN
+    PERFORM public.register_telegram_bot_webhook();
   END IF;
 
   PERFORM public.write_audit_log(
@@ -3706,9 +3937,781 @@ BEGIN
 END;
 $$;
 
+-- 6.18. Telegram Bot Kunlik Keldi-Ketdi Eslatmalar, Webhook va pg_cron
+CREATE OR REPLACE FUNCTION public.escape_tg_html(p_text text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT replace(
+    replace(
+      replace(coalesce(p_text, ''), '&', '&amp;'),
+      '<', '&lt;'
+    ),
+    '>', '&gt;'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.format_minutes_hhmm(p_total_minutes integer)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT lpad((((((coalesce(p_total_minutes, 0) % 1440) + 1440) % 1440) / 60))::text, 2, '0')
+         || ':' ||
+         lpad((((((coalesce(p_total_minutes, 0) % 1440) + 1440) % 1440) % 60))::text, 2, '0');
+$$;
+
+CREATE OR REPLACE FUNCTION public.try_parse_jsonb(p_raw text)
+RETURNS jsonb
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public
+AS $$
+BEGIN
+  IF p_raw IS NULL OR trim(p_raw) = '' THEN
+    RETURN NULL;
+  END IF;
+  RETURN p_raw::jsonb;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.reconcile_telegram_reminder_statuses()
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_updated integer := 0;
+BEGIN
+  WITH parsed AS (
+    SELECT
+      l.id AS log_id,
+      r.status_code,
+      r.timed_out,
+      r.error_msg,
+      public.try_parse_jsonb(r.content) AS body_json
+    FROM public.telegram_reminder_logs l
+    JOIN net._http_response r ON r.id = l.pg_net_request_id
+    WHERE l.delivery_status = 'queued'
+      AND l.pg_net_request_id IS NOT NULL
+  ),
+  resolved AS (
+    UPDATE public.telegram_reminder_logs tgt
+    SET
+      delivery_status = CASE
+        WHEN coalesce(p.timed_out, false) = false
+             AND p.error_msg IS NULL
+             AND p.status_code = 200
+             AND coalesce((p.body_json->>'ok')::boolean, false) = true
+          THEN 'sent'
+        ELSE 'failed'
+      END,
+      error_detail = CASE
+        WHEN coalesce(p.timed_out, false) = false
+             AND p.error_msg IS NULL
+             AND p.status_code = 200
+             AND coalesce((p.body_json->>'ok')::boolean, false) = true
+          THEN ''
+        ELSE left(
+          coalesce(
+            nullif(p.body_json->>'description', ''),
+            nullif(p.error_msg, ''),
+            CASE WHEN coalesce(p.timed_out, false) THEN 'So''rov vaqti tugadi (timeout)' ELSE NULL END,
+            'HTTP ' || coalesce(p.status_code::text, 'xatolik')
+          ),
+          240
+        )
+      END
+    FROM parsed p
+    WHERE tgt.id = p.log_id
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_updated FROM resolved;
+
+  DELETE FROM public.telegram_reminder_logs
+  WHERE created_at < (now() - interval '45 days');
+
+  RETURN v_updated;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.enqueue_telegram_message(
+  p_user_id uuid,
+  p_telegram_id bigint,
+  p_work_date date,
+  p_kind text,
+  p_scheduled_time text,
+  p_text text,
+  p_button_text text DEFAULT '📲 Davomatni qayd etish',
+  p_webapp_url text DEFAULT NULL
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_token text;
+  v_url text;
+  v_log_id uuid;
+  v_req_id bigint;
+  v_body jsonb;
+BEGIN
+  IF p_telegram_id IS NULL OR trim(coalesce(p_text, '')) = '' THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT trim(coalesce(telegram_bot_token, ''))
+  INTO v_token
+  FROM public.app_secrets
+  WHERE id = 1;
+
+  IF v_token = '' THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT coalesce(
+    nullif(trim(coalesce(p_webapp_url, '')), ''),
+    nullif(trim(coalesce(webapp_url, '')), ''),
+    'https://davomat-mini-app-davomat-mini-app.vercel.app'
+  )
+  INTO v_url
+  FROM public.settings
+  WHERE id = 1;
+
+  IF p_kind IN ('checkin', 'late_checkin', 'checkout', 'unclosed') THEN
+    INSERT INTO public.telegram_reminder_logs (
+      user_id, telegram_id, work_date, reminder_kind, scheduled_time, delivery_status
+    )
+    VALUES (
+      p_user_id, p_telegram_id, p_work_date, p_kind, coalesce(p_scheduled_time, ''), 'queued'
+    )
+    ON CONFLICT (user_id, work_date, reminder_kind)
+      WHERE reminder_kind IN ('checkin', 'late_checkin', 'checkout', 'unclosed')
+    DO NOTHING
+    RETURNING id INTO v_log_id;
+
+    IF v_log_id IS NULL THEN
+      RETURN NULL;
+    END IF;
+  ELSE
+    INSERT INTO public.telegram_reminder_logs (
+      user_id, telegram_id, work_date, reminder_kind, scheduled_time, delivery_status
+    )
+    VALUES (
+      p_user_id, p_telegram_id, p_work_date, p_kind, coalesce(p_scheduled_time, ''), 'queued'
+    )
+    RETURNING id INTO v_log_id;
+  END IF;
+
+  v_body := jsonb_build_object(
+    'chat_id', p_telegram_id,
+    'text', p_text,
+    'parse_mode', 'HTML',
+    'disable_web_page_preview', true
+  );
+
+  IF v_url ~ '^https://' AND trim(coalesce(p_button_text, '')) <> '' THEN
+    v_body := v_body || jsonb_build_object(
+      'reply_markup',
+      jsonb_build_object(
+        'inline_keyboard',
+        jsonb_build_array(
+          jsonb_build_array(
+            jsonb_build_object(
+              'text', trim(p_button_text),
+              'web_app', jsonb_build_object('url', v_url)
+            )
+          )
+        )
+      )
+    );
+  END IF;
+
+  SELECT net.http_post(
+    url := 'https://api.telegram.org/bot' || v_token || '/sendMessage',
+    body := v_body,
+    headers := '{"Content-Type": "application/json"}'::jsonb,
+    timeout_milliseconds := 5000
+  ) INTO v_req_id;
+
+  UPDATE public.telegram_reminder_logs
+  SET pg_net_request_id = v_req_id
+  WHERE id = v_log_id;
+
+  RETURN v_req_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.register_telegram_bot_webhook()
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_token text;
+  v_secret text;
+  v_webapp_url text;
+  v_webhook_url text;
+  v_req_id bigint;
+BEGIN
+  SELECT trim(coalesce(telegram_bot_token, '')), trim(coalesce(telegram_webhook_secret, ''))
+  INTO v_token, v_secret
+  FROM public.app_secrets
+  WHERE id = 1;
+
+  IF v_token = '' THEN
+    RETURN NULL;
+  END IF;
+
+  IF length(v_secret) < 32 THEN
+    v_secret := encode(extensions.gen_random_bytes(32), 'hex');
+    UPDATE public.app_secrets SET telegram_webhook_secret = v_secret WHERE id = 1;
+  END IF;
+
+  SELECT rtrim(coalesce(nullif(trim(webapp_url), ''), 'https://davomat-mini-app-davomat-mini-app.vercel.app'), '/')
+  INTO v_webapp_url
+  FROM public.settings
+  WHERE id = 1;
+
+  IF v_webapp_url !~ '^https://' THEN
+    RETURN NULL;
+  END IF;
+
+  v_webhook_url := v_webapp_url || '/api/telegram-webhook';
+
+  SELECT net.http_post(
+    url := 'https://api.telegram.org/bot' || v_token || '/setWebhook',
+    body := jsonb_build_object(
+      'url', v_webhook_url,
+      'secret_token', v_secret,
+      'allowed_updates', jsonb_build_array('message'),
+      'drop_pending_updates', false
+    ),
+    headers := '{"Content-Type": "application/json"}'::jsonb,
+    timeout_milliseconds := 5000
+  ) INTO v_req_id;
+
+  RETURN v_req_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.dispatch_scheduled_telegram_reminders()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_s public.settings%ROWTYPE;
+  v_token text;
+  v_now_local timestamp;
+  v_today date;
+  v_unclosed_date date;
+  v_now_min integer;
+  v_isodow integer;
+  v_checkin_min integer;
+  v_late_min integer;
+  v_checkout_min integer;
+  v_unclosed_min integer;
+  v_office_html text;
+  v_rec record;
+  v_req_id bigint;
+  v_sent_checkin integer := 0;
+  v_sent_late integer := 0;
+  v_sent_checkout integer := 0;
+  v_sent_unclosed integer := 0;
+BEGIN
+  PERFORM public.reconcile_telegram_reminder_statuses();
+
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  IF NOT FOUND OR NOT coalesce(v_s.reminders_enabled, true) THEN
+    RETURN jsonb_build_object('ok', true, 'skipped', 'disabled');
+  END IF;
+
+  SELECT trim(coalesce(telegram_bot_token, '')) INTO v_token FROM public.app_secrets WHERE id = 1;
+  IF v_token = '' THEN
+    RETURN jsonb_build_object('ok', true, 'skipped', 'no_bot_token');
+  END IF;
+
+  v_now_local := now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent');
+  v_today := v_now_local::date;
+  v_now_min := (EXTRACT(HOUR FROM v_now_local)::integer * 60) + EXTRACT(MINUTE FROM v_now_local)::integer;
+  v_isodow := EXTRACT(ISODOW FROM v_now_local)::integer;
+
+  IF NOT (v_isodow = ANY(coalesce(v_s.reminder_days, '{1,2,3,4,5,6,7}'::integer[]))) THEN
+    RETURN jsonb_build_object('ok', true, 'skipped', 'day_off', 'isodow', v_isodow);
+  END IF;
+
+  v_office_html := public.escape_tg_html(coalesce(nullif(v_s.office_name, ''), 'Ishxona'));
+  v_checkin_min := public.parse_hhmm_minutes(v_s.reminder_checkin_time, NULL);
+  v_late_min := public.parse_hhmm_minutes(v_s.reminder_late_checkin_time, NULL);
+  v_checkout_min := public.parse_hhmm_minutes(v_s.reminder_checkout_time, NULL);
+  v_unclosed_min := public.parse_hhmm_minutes(v_s.reminder_unclosed_time, NULL);
+
+  IF v_checkin_min IS NOT NULL AND (v_now_min - v_checkin_min) BETWEEN 0 AND 20 THEN
+    FOR v_rec IN
+      SELECT u.id, u.telegram_id, u.full_name
+      FROM public.users u
+      WHERE u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.is_approved = true
+        AND u.telegram_id IS NOT NULL
+        AND (v_s.reminder_include_admins OR u.role = 'employee')
+        AND NOT EXISTS (
+          SELECT 1 FROM public.attendance_logs l
+          WHERE l.user_id = u.id
+            AND l.work_date = v_today
+            AND (l.status <> 'Ishda' OR l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        )
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_today,
+        'checkin',
+        v_s.reminder_checkin_time,
+        format(
+          E'🌅 <b>Xayrli tong, %s!</b>\n\n🏢 <b>%s</b> — ish boshlanish vaqti: <b>%s</b>.\nIsh joyiga yetib kelganingizda <b>«Keldim»</b> jonli selfisini yuborishni unutmang.',
+          public.escape_tg_html(v_rec.full_name),
+          v_office_html,
+          public.escape_tg_html(v_s.work_start)
+        ),
+        '🟢 Keldim (Davomatni ochish)',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_sent_checkin := v_sent_checkin + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF coalesce(v_s.reminder_late_checkin_enabled, true)
+     AND v_late_min IS NOT NULL
+     AND (v_now_min - v_late_min) BETWEEN 0 AND 20 THEN
+    FOR v_rec IN
+      SELECT u.id, u.telegram_id, u.full_name
+      FROM public.users u
+      WHERE u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.is_approved = true
+        AND u.telegram_id IS NOT NULL
+        AND (v_s.reminder_include_admins OR u.role = 'employee')
+        AND NOT EXISTS (
+          SELECT 1 FROM public.attendance_logs l
+          WHERE l.user_id = u.id
+            AND l.work_date = v_today
+            AND (l.status <> 'Ishda' OR l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        )
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_today,
+        'late_checkin',
+        v_s.reminder_late_checkin_time,
+        format(
+          E'⏰ <b>Davomat eslatmasi, %s!</b>\n\nBugungi kelish vaqtingiz hali qayd etilmadi (reja: <b>%s</b>).\nAgar ishda bo''lsangiz, ilovani ochib <b>«Keldim»</b> selfisini hozir tasdiqlang.',
+          public.escape_tg_html(v_rec.full_name),
+          public.escape_tg_html(v_s.work_start)
+        ),
+        '📸 Kelishni tasdiqlash',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_sent_late := v_sent_late + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF v_checkout_min IS NOT NULL AND (v_now_min - v_checkout_min) BETWEEN 0 AND 20 THEN
+    FOR v_rec IN
+      SELECT
+        u.id,
+        u.telegram_id,
+        u.full_name,
+        coalesce(nullif(l.arrival_time, ''), '—') AS arrival_time,
+        EXISTS (
+          SELECT 1 FROM public.shift_exits e
+          WHERE e.attendance_id = l.id AND trim(coalesce(e.return_time, '')) = ''
+        ) AS has_open_exit
+      FROM public.attendance_logs l
+      JOIN public.users u ON u.id = l.user_id
+      WHERE l.work_date = v_today
+        AND l.status = 'Ishda'
+        AND (l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        AND l.check_out_at IS NULL
+        AND trim(coalesce(l.departure_time, '')) = ''
+        AND u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.telegram_id IS NOT NULL
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_today,
+        'checkout',
+        v_s.reminder_checkout_time,
+        CASE
+          WHEN v_rec.has_open_exit THEN
+            format(
+              E'🌇 <b>Ish vaqti yakunlandi, %s!</b>\n\n🏢 <b>%s</b> (%s – %s)\nSizda vaqtincha chiqish va bugungi smena hali ochiq turibdi (kelish: <b>%s</b>). Ishdan ketayotganda ilovani ochib qaytish/ketishni tasdiqlashni unutmang.',
+              public.escape_tg_html(v_rec.full_name),
+              v_office_html,
+              public.escape_tg_html(v_s.work_start),
+              public.escape_tg_html(v_s.work_end),
+              public.escape_tg_html(v_rec.arrival_time)
+            )
+          ELSE
+            format(
+              E'🌇 <b>Ish vaqti yakunlandi, %s!</b>\n\n🏢 <b>%s</b> — rejadagi tugash vaqti: <b>%s</b>.\nIshdan chiqayotganda <b>«Ketdim»</b> selfisini yuborishni unutmang — shunda bugungi ish soatlaringiz va maoshingiz aniq hisoblanadi.',
+              public.escape_tg_html(v_rec.full_name),
+              v_office_html,
+              public.escape_tg_html(v_s.work_end)
+            )
+        END,
+        '🔴 Ketdim (Smenani yopish)',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_sent_checkout := v_sent_checkout + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF coalesce(v_s.reminder_unclosed_enabled, true)
+     AND v_unclosed_min IS NOT NULL
+     AND (v_now_min - v_unclosed_min) BETWEEN 0 AND 20 THEN
+    v_unclosed_date := CASE WHEN v_unclosed_min < 240 THEN (v_today - 1) ELSE v_today END;
+    FOR v_rec IN
+      SELECT
+        u.id,
+        u.telegram_id,
+        u.full_name,
+        coalesce(nullif(l.arrival_time, ''), '—') AS arrival_time
+      FROM public.attendance_logs l
+      JOIN public.users u ON u.id = l.user_id
+      WHERE l.work_date = v_unclosed_date
+        AND l.status = 'Ishda'
+        AND (l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        AND l.check_out_at IS NULL
+        AND trim(coalesce(l.departure_time, '')) = ''
+        AND u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.telegram_id IS NOT NULL
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_unclosed_date,
+        'unclosed',
+        v_s.reminder_unclosed_time,
+        format(
+          E'⚠️ <b>Smenangiz hali yopilmagan, %s!</b>\n\nSoat <b>%s</b> da «Keldim» qilgansiz, ammo <b>«Ketdim»</b> qayd etilmagan.\nOchiq qolgan smena yakuniy maosh hisobiga qo''shilmaydi — iltimos, hozir smenani yoping yoki adminga xabar bering.',
+          public.escape_tg_html(v_rec.full_name),
+          public.escape_tg_html(v_rec.arrival_time)
+        ),
+        '📲 Smenani tekshirish va yopish',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_sent_unclosed := v_sent_unclosed + 1;
+      END IF;
+    END LOOP;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'local_date', v_today,
+    'local_time', to_char(v_now_local, 'HH24:MI'),
+    'queued', jsonb_build_object(
+      'checkin', v_sent_checkin,
+      'late_checkin', v_sent_late,
+      'checkout', v_sent_checkout,
+      'unclosed', v_sent_unclosed
+    )
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_admin_test_telegram_reminder(
+  p_session_token text,
+  p_target text DEFAULT 'self'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_s public.settings%ROWTYPE;
+  v_token text;
+  v_now_local timestamp;
+  v_today date;
+  v_now_hhmm text;
+  v_office_html text;
+  v_mode text;
+  v_rec record;
+  v_req_id bigint;
+  v_count integer := 0;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  SELECT trim(coalesce(telegram_bot_token, '')) INTO v_token FROM public.app_secrets WHERE id = 1;
+
+  IF v_token = '' THEN
+    RAISE EXCEPTION 'Telegram Bot Token kiritilmagan. Avval Sozlamalarda Bot Tokenni saqlang.';
+  END IF;
+
+  v_now_local := now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent');
+  v_today := v_now_local::date;
+  v_now_hhmm := to_char(v_now_local, 'HH24:MI');
+  v_office_html := public.escape_tg_html(coalesce(nullif(v_s.office_name, ''), 'Ishxona'));
+  v_mode := coalesce(nullif(trim(p_target), ''), 'self');
+
+  IF v_mode = 'self' THEN
+    IF v_admin.telegram_id IS NULL THEN
+      RAISE EXCEPTION 'Sizning admin profilingizga Telegram ID biriktirilmagan.';
+    END IF;
+    v_req_id := public.enqueue_telegram_message(
+      v_admin.id,
+      v_admin.telegram_id,
+      v_today,
+      'admin_test',
+      v_now_hhmm,
+      format(
+        E'✅ <b>Sinov eslatmasi muvaffaqiyatli!</b>\n\n🏢 <b>%s</b>\n🔔 Kunlik jadval:\n• Kelish eslatmasi: <b>%s</b>%s\n• Ketish eslatmasi: <b>%s</b>%s\n\nBot har kuni belgilangan vaqtlarda xodimlarga keldi-ketdini eslatib turadi.',
+        v_office_html,
+        public.escape_tg_html(v_s.reminder_checkin_time),
+        CASE WHEN v_s.reminder_late_checkin_enabled THEN ' (qayta: ' || public.escape_tg_html(v_s.reminder_late_checkin_time) || ')' ELSE '' END,
+        public.escape_tg_html(v_s.reminder_checkout_time),
+        CASE WHEN v_s.reminder_unclosed_enabled THEN ' (ochiq smena: ' || public.escape_tg_html(v_s.reminder_unclosed_time) || ')' ELSE '' END
+      ),
+      '📲 Davomat ilovasini ochish',
+      v_s.webapp_url
+    );
+    IF v_req_id IS NOT NULL THEN
+      v_count := 1;
+    END IF;
+  ELSIF v_mode = 'missing_checkin' THEN
+    FOR v_rec IN
+      SELECT u.id, u.telegram_id, u.full_name
+      FROM public.users u
+      WHERE u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.is_approved = true
+        AND u.telegram_id IS NOT NULL
+        AND (v_s.reminder_include_admins OR u.role = 'employee')
+        AND NOT EXISTS (
+          SELECT 1 FROM public.attendance_logs l
+          WHERE l.user_id = u.id
+            AND l.work_date = v_today
+            AND (l.status <> 'Ishda' OR l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        )
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_today,
+        'admin_test',
+        v_now_hhmm,
+        format(
+          E'📢 <b>Davomat eslatmasi, %s!</b>\n\n🏢 <b>%s</b> — bugungi kelish davomatingiz hali qayd etilmagan (reja: <b>%s</b>).\nIlovani ochib <b>«Keldim»</b> jonli selfisini yuboring.',
+          public.escape_tg_html(v_rec.full_name),
+          v_office_html,
+          public.escape_tg_html(v_s.work_start)
+        ),
+        '🟢 Keldim (Davomatni ochish)',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_count := v_count + 1;
+      END IF;
+    END LOOP;
+  ELSIF v_mode = 'open_checkout' THEN
+    FOR v_rec IN
+      SELECT u.id, u.telegram_id, u.full_name, coalesce(nullif(l.arrival_time, ''), '—') AS arrival_time
+      FROM public.attendance_logs l
+      JOIN public.users u ON u.id = l.user_id
+      WHERE l.work_date = v_today
+        AND l.status = 'Ishda'
+        AND (l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+        AND l.check_out_at IS NULL
+        AND trim(coalesce(l.departure_time, '')) = ''
+        AND u.is_active = true
+        AND u.employment_status = 'active'
+        AND u.telegram_id IS NOT NULL
+    LOOP
+      v_req_id := public.enqueue_telegram_message(
+        v_rec.id,
+        v_rec.telegram_id,
+        v_today,
+        'admin_test',
+        v_now_hhmm,
+        format(
+          E'📢 <b>Smenani yopish eslatmasi, %s!</b>\n\n🏢 <b>%s</b> — bugungi smenangiz hali ochiq (kelish: <b>%s</b>).\nIshni yakunlagan bo''lsangiz, ilovani ochib <b>«Ketdim»</b> selfisini tasdiqlang.',
+          public.escape_tg_html(v_rec.full_name),
+          v_office_html,
+          public.escape_tg_html(v_rec.arrival_time)
+        ),
+        '🔴 Ketdim (Smenani yopish)',
+        v_s.webapp_url
+      );
+      IF v_req_id IS NOT NULL THEN
+        v_count := v_count + 1;
+      END IF;
+    END LOOP;
+  ELSE
+    RAISE EXCEPTION 'Noto''g''ri eslatma rejimi: %', v_mode;
+  END IF;
+
+  PERFORM public.write_audit_log(
+    v_admin.id,
+    v_admin.full_name,
+    NULL,
+    'telegram_reminders',
+    v_mode,
+    'MANUAL_REMINDER',
+    NULL,
+    jsonb_build_object('target', v_mode, 'queued_count', v_count),
+    format('Telegram eslatma yuborildi (%s: %s ta)', v_mode, v_count)
+  );
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'target', v_mode,
+    'queued_count', v_count
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_telegram_bot_webhook(
+  p_secret_token text,
+  p_update jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_expected_secret text;
+  v_s public.settings%ROWTYPE;
+  v_msg jsonb;
+  v_chat_id bigint;
+  v_chat_type text;
+  v_text text;
+  v_first_name text;
+  v_user public.users%ROWTYPE;
+  v_has_user boolean := false;
+  v_today date;
+  v_log public.attendance_logs%ROWTYPE;
+  v_has_log boolean := false;
+  v_status_line text;
+  v_reply text;
+BEGIN
+  SELECT trim(coalesce(telegram_webhook_secret, ''))
+  INTO v_expected_secret
+  FROM public.app_secrets
+  WHERE id = 1;
+
+  IF v_expected_secret = '' OR coalesce(trim(p_secret_token), '') <> v_expected_secret THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'unauthorized');
+  END IF;
+
+  v_msg := p_update->'message';
+  IF v_msg IS NULL OR jsonb_typeof(v_msg) <> 'object' THEN
+    RETURN jsonb_build_object('ok', true, 'ignored', 'not_message');
+  END IF;
+
+  v_chat_type := coalesce(v_msg->'chat'->>'type', '');
+  IF v_chat_type <> 'private' THEN
+    RETURN jsonb_build_object('ok', true, 'ignored', 'not_private');
+  END IF;
+
+  IF coalesce((v_msg->'from'->>'is_bot')::boolean, false) THEN
+    RETURN jsonb_build_object('ok', true, 'ignored', 'from_bot');
+  END IF;
+
+  v_chat_id := (v_msg->'chat'->>'id')::bigint;
+  v_text := trim(coalesce(v_msg->>'text', ''));
+  v_first_name := trim(coalesce(v_msg->'from'->>'first_name', 'Xodim'));
+
+  IF v_chat_id IS NULL OR v_text = '' THEN
+    RETURN jsonb_build_object('ok', true, 'ignored', 'empty');
+  END IF;
+
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  v_today := (now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'))::date;
+
+  SELECT * INTO v_user FROM public.users WHERE telegram_id = v_chat_id LIMIT 1;
+  v_has_user := FOUND;
+
+  IF v_has_user THEN
+    SELECT * INTO v_log FROM public.attendance_logs WHERE user_id = v_user.id AND work_date = v_today LIMIT 1;
+    v_has_log := FOUND;
+  END IF;
+
+  IF NOT v_has_user THEN
+    v_status_line := E'ℹ️ Telegram ID raqamingiz: <code>' || v_chat_id::text || E'</code>.\nIlovani ochib taklif kodi yoki so''rov orqali profilingizni ulang.';
+  ELSIF NOT v_has_log OR (v_log.status = 'Ishda' AND v_log.check_in_at IS NULL AND trim(coalesce(v_log.arrival_time, '')) = '') THEN
+    v_status_line := '📌 Bugungi holat: <b>Hali kelish qayd etilmagan</b>';
+  ELSIF v_log.status <> 'Ishda' THEN
+    v_status_line := '📌 Bugungi holat: <b>' || public.escape_tg_html(v_log.status) || '</b>';
+  ELSIF v_log.check_out_at IS NULL AND trim(coalesce(v_log.departure_time, '')) = '' THEN
+    v_status_line := '🟢 Bugungi holat: <b>Ishda</b> (kelish: <b>' || public.escape_tg_html(v_log.arrival_time) || '</b>, smena ochiq)';
+  ELSE
+    v_status_line := '✅ Bugungi smena yopilgan: <b>' || public.escape_tg_html(v_log.arrival_time) || ' – ' || public.escape_tg_html(v_log.departure_time) || '</b>';
+  END IF;
+
+  v_reply := format(
+    E'Assalomu alaykum, <b>%s</b>! 👋\n\n🏢 <b>%s</b> (%s – %s)\n%s\n\n🔔 <b>Kunlik bot eslatmalari %s:</b>\n• Kelish eslatmasi: <b>%s</b>\n• Ketish eslatmasi: <b>%s</b>\n\nDavomatni qayd etish uchun quyidagi tugmani bosing:',
+    public.escape_tg_html(CASE WHEN v_has_user THEN v_user.full_name ELSE v_first_name END),
+    public.escape_tg_html(coalesce(nullif(v_s.office_name, ''), 'Ishxona')),
+    public.escape_tg_html(v_s.work_start),
+    public.escape_tg_html(v_s.work_end),
+    v_status_line,
+    CASE WHEN coalesce(v_s.reminders_enabled, true) THEN 'faol' ELSE 'vaqtincha o''chirilgan' END,
+    public.escape_tg_html(v_s.reminder_checkin_time),
+    public.escape_tg_html(v_s.reminder_checkout_time)
+  );
+
+  PERFORM public.enqueue_telegram_message(
+    CASE WHEN v_has_user THEN v_user.id ELSE NULL END,
+    v_chat_id,
+    v_today,
+    'bot_reply',
+    to_char(now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'), 'HH24:MI'),
+    v_reply,
+    '📲 Davomat ilovasini ochish',
+    v_s.webapp_url
+  );
+
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
 -- ============================================================================
--- 7. RUXSATLAR (Grants — faqat ruxsat etilgan RPC funksiyalar)
+-- 7. RUXSATLAR (Grants — faqat ruxsat etilgan RPC funksiyalar) VA PG_CRON
 -- ============================================================================
+
+REVOKE ALL ON FUNCTION
+  public.escape_tg_html(text),
+  public.format_minutes_hhmm(integer),
+  public.try_parse_jsonb(text),
+  public.reconcile_telegram_reminder_statuses(),
+  public.enqueue_telegram_message(uuid, bigint, date, text, text, text, text, text),
+  public.dispatch_scheduled_telegram_reminders(),
+  public.register_telegram_bot_webhook()
+FROM PUBLIC, anon, authenticated;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 
@@ -3746,8 +4749,16 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_admin_delete_task_reward(text, uuid, text),
   public.rpc_admin_save_adjustment(text, jsonb),
   public.rpc_admin_delete_adjustment(text, uuid, text),
-  public.rpc_admin_set_period_status(text, text, text, text, jsonb)
+  public.rpc_admin_set_period_status(text, text, text, text, jsonb),
+  public.rpc_admin_test_telegram_reminder(text, text),
+  public.rpc_telegram_bot_webhook(text, jsonb)
 TO anon, authenticated;
+
+SELECT cron.schedule(
+  'davomat_daily_telegram_reminders',
+  '* * * * *',
+  $$SELECT public.dispatch_scheduled_telegram_reminders();$$
+);
 
 -- ============================================================================
 -- 8. SUPABASE STORAGE: "selfies" BUCKET (Siqilgan JPEG selfilar, max 512 KB)

@@ -54,6 +54,16 @@
     default_daily_hours: 9,
     default_overtime_multiplier: 1.0,
     max_shift_hours: 14,
+    reminders_enabled: true,
+    reminder_checkin_time: '08:50',
+    reminder_late_checkin_enabled: true,
+    reminder_late_checkin_time: '09:15',
+    reminder_checkout_time: '18:00',
+    reminder_unclosed_enabled: true,
+    reminder_unclosed_time: '20:30',
+    reminder_days: /** @type {number[]} */ ([1, 2, 3, 4, 5, 6, 7]),
+    reminder_include_admins: false,
+    webapp_url: 'https://davomat-mini-app-davomat-mini-app.vercel.app',
     admin_telegram_ids: /** @type {number[]} */ ([]),
     bot_token_configured: false,
   };
@@ -71,6 +81,8 @@
     sessionToken: '',
     authMethod: '',
     botTokenConfigured: false,
+    botUsername: 'Qrupni_davomat_bot',
+    reminderStats: /** @type {any} */ (null),
     hmacVerified: false,
 
     tgWebApp: null,
@@ -862,6 +874,11 @@
           p_note: note,
           p_snapshot: snapshot,
         }),
+      testTelegramReminder: (token, target = 'self') =>
+        callRpc('rpc_admin_test_telegram_reminder', {
+          p_session_token: token,
+          p_target: target,
+        }),
     };
   }
 
@@ -1072,6 +1089,19 @@
             timezone: db.settings.timezone,
           },
           bot_token_configured: db.botTokenConfigured,
+          bot_username: 'Qrupni_davomat_bot',
+          reminder_stats: isEmp
+            ? null
+            : {
+                cron_active: true,
+                bot_username: 'Qrupni_davomat_bot',
+                today_sent: (db.reminderLogs || []).filter((x) => x.delivery_status === 'sent').length,
+                today_queued: 0,
+                today_failed: 0,
+                linked_recipients: db.users.filter((u) => u.is_active && u.telegram_id && (db.settings.reminder_include_admins || u.role === 'employee')).length,
+                unlinked_recipients: db.users.filter((u) => u.is_active && !u.telegram_id && (db.settings.reminder_include_admins || u.role === 'employee')).length,
+                recent_logs: db.reminderLogs || [],
+              },
           settings: db.settings,
           me,
           users: isEmp ? [me] : db.users,
@@ -1190,9 +1220,26 @@
       saveSettings: async (_t, patch) => {
         const db = loadOrInitDemoDb();
         Object.assign(db.settings, patch);
-        addDemoAudit(db, 'UPDATE', 'settings', '1', null, 'Sozlamalar yangilandi');
+        addDemoAudit(db, 'UPDATE', 'settings', '1', null, patch.audit_reason || 'Sozlamalar yangilandi');
         saveDemoDb(db);
         return { ok: true, settings: db.settings, bot_token_configured: db.botTokenConfigured };
+      },
+      testTelegramReminder: async (_t, target = 'self') => {
+        const db = loadOrInitDemoDb();
+        const now = formatTzParts(new Date(), db.settings.timezone);
+        db.reminderLogs = db.reminderLogs || [];
+        db.reminderLogs.unshift({
+          id: genUuid(),
+          full_name: target === 'self' ? 'Otabek (Admin)' : 'Azizbek',
+          reminder_kind: 'admin_test',
+          scheduled_time: now.time,
+          delivery_status: 'sent',
+          error_detail: '',
+          created_at: new Date().toISOString(),
+        });
+        addDemoAudit(db, 'MANUAL_REMINDER', 'telegram_reminders', target, null, `Demo eslatma (${target})`);
+        saveDemoDb(db);
+        return { ok: true, target, queued_count: 1 };
       },
       saveUser: async (_t, p) => {
         const db = loadOrInitDemoDb();
@@ -1850,6 +1897,8 @@
     state.auditLogs = Array.isArray(res.audit_logs) ? res.audit_logs : [];
     state.settings = { ...DEFAULT_SETTINGS, ...(res.settings || {}) };
     state.botTokenConfigured = Boolean(res.bot_token_configured);
+    state.botUsername = String(res.bot_username || 'Qrupni_davomat_bot').replace(/^@/, '');
+    state.reminderStats = res.reminder_stats || null;
     syncServerClock(res.server_now);
 
     if (!state.dailyDate) state.dailyDate = state.serverDate;
@@ -2530,6 +2579,16 @@
     const me = state.me;
     if (!me) return;
     $('empHrProfileGrid').innerHTML = buildHrGridHtml(me, false);
+
+    const remEnabled = state.settings.reminders_enabled !== false && state.botTokenConfigured;
+    const remBadge = $('empReminderBadge');
+    remBadge.textContent = remEnabled ? 'Faol' : 'O\'chirilgan';
+    remBadge.className = `badge ${remEnabled ? 'badge-green' : 'badge-neutral'}`;
+    const botHandle = `@${state.botUsername || 'Qrupni_davomat_bot'}`;
+    $('empOpenBotChatBtn').textContent = `🔔 ${botHandle} ni ochish (/start)`;
+    $('empReminderScheduleText').innerHTML = remEnabled
+      ? `Bot har kuni kelish (<strong>${escapeHtml(state.settings.reminder_checkin_time || '08:50')}</strong>) va ketish (<strong>${escapeHtml(state.settings.reminder_checkout_time || '18:00')}</strong>) vaqtida eslatma yuboradi. Eslatmalar kelishi uchun ${escapeHtml(botHandle)} botiga kamida bir marta <strong>Start</strong> bosing.`
+      : 'Hozircha kunlik bot eslatmalari administrator tomonidan vaqtincha o\'chirilgan.';
 
     const myAudits = state.auditLogs || [];
     const listEl = $('empAuditList');
@@ -3855,8 +3914,108 @@
       .join('');
   }
 
+  function formatMinutesToHhmm(totalMinutes) {
+    const wrapped = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(wrapped / 60)).padStart(2, '0');
+    const mm = String(wrapped % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  function formatReminderKindUz(kind) {
+    const map = {
+      checkin: 'Kelish',
+      late_checkin: 'Kechikish',
+      checkout: 'Ketish',
+      unclosed: 'Ochiq smena',
+      admin_test: 'Qo\'lda/Sinov',
+    };
+    return map[kind] || kind || 'Eslatma';
+  }
+
   // 9E. Admin Sozlamalar
   function renderAdminSettings() {
+    const s = state.settings || DEFAULT_SETTINGS;
+    const stats = state.reminderStats || null;
+    const botHandle = `@${(stats && stats.bot_username) || state.botUsername || 'Qrupni_davomat_bot'}`;
+    const remEnabled = s.reminders_enabled !== false;
+
+    $('reminderBotMetaText').textContent = `${botHandle} • ${s.timezone || 'Asia/Tashkent'} (24 soatlik)`;
+    const remBadge = $('reminderStatusBadge');
+    if (!state.botTokenConfigured) {
+      remBadge.textContent = 'Token kiritilmagan';
+      remBadge.className = 'badge badge-amber';
+    } else if (!remEnabled) {
+      remBadge.textContent = 'O\'chirilgan';
+      remBadge.className = 'badge badge-neutral';
+    } else if (stats && stats.cron_active === false) {
+      remBadge.textContent = 'Cron nofaol';
+      remBadge.className = 'badge badge-amber';
+    } else {
+      remBadge.textContent = 'pg_cron Faol';
+      remBadge.className = 'badge badge-green';
+    }
+
+    if (stats) {
+      const unlinkedTxt = stats.unlinked_recipients > 0 ? ` • IDsiz: ${stats.unlinked_recipients}` : '';
+      const failedTxt = stats.today_failed > 0 ? ` • Xato: ${stats.today_failed}` : '';
+      $('reminderStatsSummary').textContent =
+        `Telegram ulangan: ${stats.linked_recipients || 0} ta${unlinkedTxt} • Bugun yuborildi: ${stats.today_sent || 0} ta${failedTxt}`;
+    } else {
+      const linkedCount = state.users.filter(
+        (u) => u.is_active && u.employment_status === 'active' && u.telegram_id && (s.reminder_include_admins || u.role === 'employee')
+      ).length;
+      $('reminderStatsSummary').textContent = `Telegram ID ulangan qabul qiluvchilar: ${linkedCount} ta`;
+    }
+
+    $('remindersEnabledToggle').checked = remEnabled;
+    $('reminderCheckinInput').value = s.reminder_checkin_time || '08:50';
+    $('reminderCheckoutInput').value = s.reminder_checkout_time || '18:00';
+    $('reminderLateEnabledToggle').checked = s.reminder_late_checkin_enabled !== false;
+    $('reminderLateCheckinInput').value = s.reminder_late_checkin_time || '09:15';
+    $('reminderUnclosedEnabledToggle').checked = s.reminder_unclosed_enabled !== false;
+    $('reminderUnclosedInput').value = s.reminder_unclosed_time || '20:30';
+    $('reminderIncludeAdminsToggle').checked = Boolean(s.reminder_include_admins);
+
+    const activeDays = new Set(
+      (Array.isArray(s.reminder_days) && s.reminder_days.length ? s.reminder_days : [1, 2, 3, 4, 5, 6, 7]).map(Number)
+    );
+    document.querySelectorAll('#reminderDaysWrap [data-reminder-day]').forEach((btn) => {
+      const d = Number(btn.dataset.reminderDay);
+      btn.classList.toggle('is-active', activeDays.has(d));
+    });
+
+    const logsBox = $('reminderRecentLogsWrap');
+    const recentLogs = stats && Array.isArray(stats.recent_logs) ? stats.recent_logs : [];
+    if (recentLogs.length) {
+      logsBox.hidden = false;
+      logsBox.innerHTML =
+        `<div class="field-label mb-xs">Oxirgi yuborilgan eslatmalar</div>` +
+        recentLogs
+          .slice(0, 8)
+          .map((item) => {
+            const stBadge =
+              item.delivery_status === 'sent'
+                ? '<span class="badge badge-green badge-xs">Yuborildi</span>'
+                : item.delivery_status === 'failed'
+                ? '<span class="badge badge-red badge-xs">Xato</span>'
+                : '<span class="badge badge-neutral badge-xs">Navbatda</span>';
+            const errNote = item.error_detail ? ` • ${escapeHtml(item.error_detail)}` : '';
+            return `
+              <div class="reminder-log-row">
+                <div>
+                  <strong>${escapeHtml(item.full_name || 'Xodim')}</strong>
+                  <span class="reminder-log-meta"> • ${escapeHtml(formatReminderKindUz(item.reminder_kind))} (${escapeHtml(item.scheduled_time || '—')})${errNote}</span>
+                </div>
+                ${stBadge}
+              </div>
+            `;
+          })
+          .join('');
+    } else {
+      logsBox.hidden = true;
+      logsBox.innerHTML = '';
+    }
+
     $('defaultRateInput').value = state.settings.default_hourly_rate_uzs ?? 25000;
     $('defaultHoursInput').value = state.settings.default_daily_hours ?? 9;
     $('defaultOtMultInput').value = state.settings.default_overtime_multiplier ?? 1.0;
@@ -5288,7 +5447,123 @@
     $('journalAddAdjBtn').addEventListener('click', () => openAdjustmentModal(null));
     $('auditSearchInput').addEventListener('input', renderAdminAuditJournal);
 
-    // Settings Controls
+    // Settings Controls: Telegram Bot Daily Reminders
+    $('empOpenBotChatBtn').addEventListener('click', () => {
+      const botUser = state.botUsername || 'Qrupni_davomat_bot';
+      const url = `https://t.me/${encodeURIComponent(botUser)}?start=eslatma`;
+      if (state.tgWebApp && typeof state.tgWebApp.openTelegramLink === 'function') {
+        state.tgWebApp.openTelegramLink(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    });
+
+    $('reminderDaysWrap').addEventListener('click', (e) => {
+      const pill = e.target.closest('[data-reminder-day]');
+      if (!pill) return;
+      pill.classList.toggle('is-active');
+    });
+
+    $('syncReminderToScheduleBtn').addEventListener('click', () => {
+      const startMin = P.parseMinutes(state.settings.work_start) ?? 540;
+      const endMin = P.parseMinutes(state.settings.work_end) ?? 1080;
+      $('reminderCheckinInput').value = formatMinutesToHhmm(startMin - 10);
+      $('reminderLateCheckinInput').value = formatMinutesToHhmm(startMin + 15);
+      $('reminderCheckoutInput').value = formatMinutesToHhmm(endMin);
+      $('reminderUnclosedInput').value = formatMinutesToHhmm(endMin + 150);
+      showToast('Vaqtlar ish jadvaliga moslandi — Saqlashni bosing', 'info');
+    });
+
+    $('saveReminderSettingsBtn').addEventListener('click', async () => {
+      const checkinTime = readAndValidateTimeInput($('reminderCheckinInput'), {
+        allowEmpty: false,
+        label: 'Kelish eslatmasi vaqti',
+      });
+      if (checkinTime === null) return;
+
+      const checkoutTime = readAndValidateTimeInput($('reminderCheckoutInput'), {
+        allowEmpty: false,
+        label: 'Ketish eslatmasi vaqti',
+      });
+      if (checkoutTime === null) return;
+
+      const lateTime = readAndValidateTimeInput($('reminderLateCheckinInput'), {
+        allowEmpty: false,
+        label: 'Kechikkanlarga qayta eslatish vaqti',
+      });
+      if (lateTime === null) return;
+
+      const unclosedTime = readAndValidateTimeInput($('reminderUnclosedInput'), {
+        allowEmpty: false,
+        label: 'Ochiq smena ogohlantirish vaqti',
+      });
+      if (unclosedTime === null) return;
+
+      const days = [...document.querySelectorAll('#reminderDaysWrap [data-reminder-day].is-active')]
+        .map((el) => Number(el.dataset.reminderDay))
+        .filter((d) => d >= 1 && d <= 7);
+
+      const enabled = $('remindersEnabledToggle').checked;
+      if (enabled && !days.length) {
+        showToast('Kamida bitta hafta kunini tanlang', 'error');
+        return;
+      }
+
+      const btn = $('saveReminderSettingsBtn');
+      btn.disabled = true;
+      try {
+        await state.adapter.saveSettings(state.sessionToken, {
+          reminders_enabled: enabled,
+          reminder_checkin_time: checkinTime,
+          reminder_checkout_time: checkoutTime,
+          reminder_late_checkin_enabled: $('reminderLateEnabledToggle').checked,
+          reminder_late_checkin_time: lateTime,
+          reminder_unclosed_enabled: $('reminderUnclosedEnabledToggle').checked,
+          reminder_unclosed_time: unclosedTime,
+          reminder_days: days.length ? days : [1, 2, 3, 4, 5, 6, 7],
+          reminder_include_admins: $('reminderIncludeAdminsToggle').checked,
+          audit_reason: `Telegram bot kunlik eslatmalari yangilandi (${checkinTime} / ${checkoutTime})`,
+        });
+        await refreshWorkspaceData();
+        showToast('Kunlik bot eslatmalari saqlandi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Saqlashda xatolik', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    const triggerManualReminder = async (target, btnEl) => {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await state.adapter.testTelegramReminder(state.sessionToken, target);
+        const cnt = res && typeof res.queued_count === 'number' ? res.queued_count : 0;
+        await new Promise((r) => setTimeout(r, 1200));
+        await refreshWorkspaceData();
+        if (target === 'self') {
+          showToast('Sinov eslatmasi Telegramingizga yuborildi!', 'success');
+        } else if (cnt > 0) {
+          showToast(`${cnt} ta xodimga Telegram eslatma yuborildi!`, 'success');
+        } else {
+          showToast('Hozir ushbu toifada eslatma yuboriladigan xodim yo\'q (0 ta)', 'info');
+        }
+      } catch (err) {
+        showToast(err.message || 'Eslatma yuborishda xatolik', 'error');
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+
+    $('testSelfReminderBtn').addEventListener('click', () =>
+      triggerManualReminder('self', $('testSelfReminderBtn'))
+    );
+    $('sendMissingCheckinBtn').addEventListener('click', () =>
+      triggerManualReminder('missing_checkin', $('sendMissingCheckinBtn'))
+    );
+    $('sendOpenCheckoutBtn').addEventListener('click', () =>
+      triggerManualReminder('open_checkout', $('sendOpenCheckoutBtn'))
+    );
+
     $('saveDefaultPayrollSettingsBtn').addEventListener('click', async () => {
       try {
         await state.adapter.saveSettings(state.sessionToken, {
