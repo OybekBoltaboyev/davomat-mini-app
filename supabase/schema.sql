@@ -4700,6 +4700,436 @@ END;
 $$;
 
 -- ============================================================================
+-- 6.19. Dam Olish va Ruxsat Kunlari (Xodim So'rovi + Admin E'loni + Bot /dam)
+-- ============================================================================
+
+ALTER TABLE public.telegram_reminder_logs
+  DROP CONSTRAINT IF EXISTS telegram_reminder_logs_reminder_kind_check;
+
+ALTER TABLE public.telegram_reminder_logs
+  ADD CONSTRAINT telegram_reminder_logs_reminder_kind_check
+  CHECK (reminder_kind IN ('checkin', 'late_checkin', 'checkout', 'unclosed', 'admin_test', 'bot_reply', 'day_off_notify'));
+
+CREATE TABLE IF NOT EXISTS public.day_off_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  work_date date NOT NULL,
+  leave_kind text NOT NULL DEFAULT 'Dam olish'
+    CHECK (leave_kind IN ('Dam olish', 'Ruxsatli')),
+  source text NOT NULL DEFAULT 'employee_request'
+    CHECK (source IN ('employee_request', 'admin_assigned')),
+  reason text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected', 'canceled')),
+  admin_note text NOT NULL DEFAULT '',
+  decided_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+  decided_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT day_off_requests_user_date_uniq UNIQUE (user_id, work_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_day_off_requests_date ON public.day_off_requests (work_date DESC, status);
+CREATE INDEX IF NOT EXISTS idx_day_off_requests_user_date ON public.day_off_requests (user_id, work_date DESC);
+CREATE INDEX IF NOT EXISTS idx_day_off_requests_pending ON public.day_off_requests (status, created_at DESC) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_day_off_requests_decided_by ON public.day_off_requests (decided_by);
+
+ALTER TABLE public.day_off_requests ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.day_off_requests FROM PUBLIC, anon, authenticated;
+
+DROP POLICY IF EXISTS deny_direct_day_off_requests ON public.day_off_requests;
+CREATE POLICY deny_direct_day_off_requests ON public.day_off_requests
+  FOR ALL TO anon, authenticated USING (false) WITH CHECK (false);
+
+DROP TRIGGER IF EXISTS trg_rt_day_off_requests ON public.day_off_requests;
+CREATE TRIGGER trg_rt_day_off_requests
+  AFTER INSERT OR UPDATE OR DELETE ON public.day_off_requests
+  FOR EACH ROW EXECUTE FUNCTION public.emit_realtime_event_fn('day_off_requests');
+
+CREATE OR REPLACE FUNCTION public.apply_day_off_to_attendance(
+  p_user_id uuid,
+  p_work_date date,
+  p_leave_kind text,
+  p_note text DEFAULT ''
+)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_s public.settings%ROWTYPE;
+  v_u public.users%ROWTYPE;
+  v_existing public.attendance_logs%ROWTYPE;
+  v_kind text;
+  v_saved public.attendance_logs%ROWTYPE;
+BEGIN
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  SELECT * INTO v_u FROM public.users WHERE id = p_user_id LIMIT 1;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+
+  v_kind := CASE WHEN p_leave_kind = 'Ruxsatli' THEN 'Ruxsatli' ELSE 'Dam olish' END;
+
+  SELECT * INTO v_existing FROM public.attendance_logs
+  WHERE user_id = p_user_id AND work_date = p_work_date LIMIT 1;
+
+  IF FOUND AND v_existing.status = 'Ishda' AND (v_existing.check_in_at IS NOT NULL OR trim(coalesce(v_existing.arrival_time, '')) <> '') THEN
+    RETURN v_existing.id;
+  END IF;
+
+  INSERT INTO public.attendance_logs (
+    user_id, work_date, status, arrival_time, departure_time,
+    scheduled_start, scheduled_end,
+    hourly_rate_snapshot, standard_hours_snapshot, overtime_multiplier_snapshot,
+    overtime_approved, verification_status, note, updated_at
+  )
+  VALUES (
+    p_user_id, p_work_date, v_kind, '', '',
+    coalesce(nullif(v_s.work_start, ''), '09:00'),
+    coalesce(nullif(v_s.work_end, ''), '18:00'),
+    coalesce(v_u.hourly_rate_uzs, v_s.default_hourly_rate_uzs, 25000),
+    coalesce(v_u.standard_daily_hours, v_s.default_daily_hours, 9.00),
+    coalesce(v_u.overtime_multiplier, v_s.default_overtime_multiplier, 1.00),
+    true, 'admin_entry', trim(coalesce(p_note, '')), now()
+  )
+  ON CONFLICT (user_id, work_date) DO UPDATE SET
+    status = EXCLUDED.status,
+    arrival_time = '',
+    departure_time = '',
+    check_in_at = NULL,
+    check_out_at = NULL,
+    verification_status = 'admin_entry',
+    note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE public.attendance_logs.note END,
+    updated_at = now()
+  RETURNING * INTO v_saved;
+
+  PERFORM public.recalculate_shift_payroll(v_saved.id);
+  RETURN v_saved.id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_employee_request_day_off(
+  p_session_token text,
+  p_from_date date,
+  p_to_date date DEFAULT NULL,
+  p_leave_kind text DEFAULT 'Dam olish',
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_me public.users%ROWTYPE;
+  v_s public.settings%ROWTYPE;
+  v_today date;
+  v_from date;
+  v_to date;
+  v_days integer;
+  v_kind text;
+  v_reason text;
+  v_d date;
+  v_date_label text;
+  v_now_hhmm text;
+  v_admin record;
+  v_notified integer := 0;
+  v_saved_ids uuid[] := '{}'::uuid[];
+  v_row_id uuid;
+BEGIN
+  v_me := public.require_session_user(p_session_token, false);
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  v_today := (now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'))::date;
+  v_now_hhmm := to_char(now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'), 'HH24:MI');
+
+  IF p_from_date IS NULL THEN RAISE EXCEPTION 'Dam olish sanasini tanlang.'; END IF;
+  v_from := p_from_date;
+  v_to := coalesce(p_to_date, p_from_date);
+  IF v_to < v_from THEN RAISE EXCEPTION 'Tugash sanasi boshlanish sanasidan oldin bo''lishi mumkin emas.'; END IF;
+
+  v_days := (v_to - v_from) + 1;
+  IF v_days > 14 THEN RAISE EXCEPTION 'Bir martada ko''pi bilan 14 kungacha so''rov yuborish mumkin.'; END IF;
+  IF v_from < (v_today - 3) THEN RAISE EXCEPTION 'O''tib ketgan sanalar uchun dam olish so''rovi yuborib bo''lmaydi.'; END IF;
+  IF v_to > (v_today + 120) THEN RAISE EXCEPTION 'Sana juda uzoq kelajakda (120 kundan ortiq).'; END IF;
+
+  v_kind := CASE WHEN trim(coalesce(p_leave_kind, '')) = 'Ruxsatli' THEN 'Ruxsatli' ELSE 'Dam olish' END;
+  v_reason := trim(coalesce(p_reason, ''));
+  IF length(v_reason) < 2 THEN RAISE EXCEPTION 'Iltimos, dam olish yoki ruxsat sababini qisqacha yozing.'; END IF;
+
+  v_d := v_from;
+  WHILE v_d <= v_to LOOP
+    PERFORM public.assert_date_unlocked(v_d);
+    IF EXISTS (
+      SELECT 1 FROM public.attendance_logs l
+      WHERE l.user_id = v_me.id AND l.work_date = v_d AND l.status = 'Ishda'
+        AND (l.check_in_at IS NOT NULL OR trim(coalesce(l.arrival_time, '')) <> '')
+    ) THEN
+      RAISE EXCEPTION '% sanada allaqachon ishga kelish qayd etilgan.', to_char(v_d, 'DD.MM.YYYY');
+    END IF;
+
+    INSERT INTO public.day_off_requests (
+      user_id, work_date, leave_kind, source, reason, status, admin_note, decided_by, decided_at, updated_at
+    )
+    VALUES (v_me.id, v_d, v_kind, 'employee_request', v_reason, 'pending', '', NULL, NULL, now())
+    ON CONFLICT (user_id, work_date) DO UPDATE SET
+      leave_kind = EXCLUDED.leave_kind,
+      source = 'employee_request',
+      reason = EXCLUDED.reason,
+      status = 'pending',
+      admin_note = '',
+      decided_by = NULL,
+      decided_at = NULL,
+      updated_at = now()
+    RETURNING id INTO v_row_id;
+
+    v_saved_ids := array_append(v_saved_ids, v_row_id);
+    v_d := v_d + 1;
+  END LOOP;
+
+  v_date_label := CASE
+    WHEN v_from = v_to THEN to_char(v_from, 'DD.MM.YYYY')
+    ELSE to_char(v_from, 'DD.MM.YYYY') || ' – ' || to_char(v_to, 'DD.MM.YYYY') || ' (' || v_days::text || ' kun)'
+  END;
+
+  FOR v_admin IN
+    SELECT u.id, u.telegram_id FROM public.users u
+    WHERE u.role = 'admin' AND u.is_active = true AND u.telegram_id IS NOT NULL
+  LOOP
+    IF public.enqueue_telegram_message(
+      v_admin.id, v_admin.telegram_id, v_from, 'day_off_notify', v_now_hhmm,
+      format(
+        E'🗓 <b>Yangi dam olish / ruxsat xabarnomasi!</b>\n\n👤 Xodim: <b>%s</b> (%s)\n📅 Sana: <b>%s</b>\n🏷 Turi: <b>%s</b>\n💬 Sabab: <i>%s</i>\n\nTasdiqlash yoki rad etish uchun ilovani oching:',
+        public.escape_tg_html(v_me.full_name),
+        public.escape_tg_html(coalesce(nullif(v_me.position_title, ''), 'Xodim')),
+        public.escape_tg_html(v_date_label),
+        public.escape_tg_html(v_kind),
+        public.escape_tg_html(v_reason)
+      ),
+      '📋 So''rovni ko''rib chiqish', v_s.webapp_url
+    ) IS NOT NULL THEN
+      v_notified := v_notified + 1;
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object('ok', true, 'days_count', v_days, 'admins_notified', v_notified, 'request_ids', to_jsonb(v_saved_ids));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_employee_cancel_day_off(
+  p_session_token text,
+  p_request_id uuid
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_me public.users%ROWTYPE;
+  v_req public.day_off_requests%ROWTYPE;
+BEGIN
+  v_me := public.require_session_user(p_session_token, false);
+  SELECT * INTO v_req FROM public.day_off_requests WHERE id = p_request_id LIMIT 1;
+  IF NOT FOUND OR v_req.user_id <> v_me.id THEN RAISE EXCEPTION 'So''rov topilmadi.'; END IF;
+  IF v_req.status <> 'pending' THEN RAISE EXCEPTION 'Faqat kutilayotgan so''rovni bekor qilish mumkin.'; END IF;
+  DELETE FROM public.day_off_requests WHERE id = v_req.id;
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_admin_resolve_day_off(
+  p_session_token text,
+  p_request_id uuid,
+  p_decision text,
+  p_admin_note text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_s public.settings%ROWTYPE;
+  v_req public.day_off_requests%ROWTYPE;
+  v_emp public.users%ROWTYPE;
+  v_decision text;
+  v_note text;
+  v_now_hhmm text;
+  v_note_line text := '';
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  v_now_hhmm := to_char(now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'), 'HH24:MI');
+
+  SELECT * INTO v_req FROM public.day_off_requests WHERE id = p_request_id LIMIT 1;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Dam olish so''rovi topilmadi.'; END IF;
+
+  v_decision := trim(coalesce(p_decision, ''));
+  IF v_decision NOT IN ('approved', 'rejected') THEN RAISE EXCEPTION 'Qaror noto''g''ri.'; END IF;
+
+  PERFORM public.assert_date_unlocked(v_req.work_date);
+  SELECT * INTO v_emp FROM public.users WHERE id = v_req.user_id LIMIT 1;
+  v_note := trim(coalesce(p_admin_note, ''));
+
+  UPDATE public.day_off_requests
+  SET status = v_decision, admin_note = v_note, decided_by = v_admin.id, decided_at = now(), updated_at = now()
+  WHERE id = v_req.id
+  RETURNING * INTO v_req;
+
+  IF v_decision = 'approved' THEN
+    PERFORM public.apply_day_off_to_attendance(
+      v_req.user_id, v_req.work_date, v_req.leave_kind,
+      trim(v_req.leave_kind || ': ' || v_req.reason || CASE WHEN v_note <> '' THEN ' (' || v_note || ')' ELSE '' END)
+    );
+  END IF;
+
+  IF v_note <> '' THEN
+    v_note_line := E'\n💬 Admin izohi: <i>' || public.escape_tg_html(v_note) || '</i>';
+  END IF;
+
+  IF v_emp.telegram_id IS NOT NULL THEN
+    PERFORM public.enqueue_telegram_message(
+      v_emp.id, v_emp.telegram_id, v_req.work_date, 'day_off_notify', v_now_hhmm,
+      CASE
+        WHEN v_decision = 'approved' THEN
+          format(
+            E'✅ <b>%s so''rovingiz tasdiqlandi!</b>\n\n📅 Sana: <b>%s</b>\n🏷 Holat: <b>%s</b>\n👤 Tasdiqladi: <b>%s</b>%s\n\nShu kuni sizga keldi-ketdi eslatmalari yuborilmaydi. Yaxshi dam oling!',
+            public.escape_tg_html(v_req.leave_kind), to_char(v_req.work_date, 'DD.MM.YYYY'),
+            public.escape_tg_html(v_req.leave_kind), public.escape_tg_html(v_admin.full_name), v_note_line
+          )
+        ELSE
+          format(
+            E'❌ <b>%s so''rovingiz rad etildi</b>\n\n📅 Sana: <b>%s</b>\n👤 Ko''rib chiqdi: <b>%s</b>%s',
+            public.escape_tg_html(v_req.leave_kind), to_char(v_req.work_date, 'DD.MM.YYYY'),
+            public.escape_tg_html(v_admin.full_name), v_note_line
+          )
+      END,
+      '📲 Davomat ilovasini ochish', v_s.webapp_url
+    );
+  END IF;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, v_req.user_id, 'day_off_requests', v_req.id::text, upper(v_decision),
+    NULL, to_jsonb(v_req),
+    format('%s (%s): %s', v_req.leave_kind, to_char(v_req.work_date, 'DD.MM.YYYY'), CASE WHEN v_decision = 'approved' THEN 'Tasdiqlandi' ELSE 'Rad etildi' END)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'request', to_jsonb(v_req));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_admin_announce_day_off(
+  p_session_token text,
+  p_from_date date,
+  p_to_date date DEFAULT NULL,
+  p_user_ids uuid[] DEFAULT NULL,
+  p_leave_kind text DEFAULT 'Dam olish',
+  p_reason text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_admin public.users%ROWTYPE;
+  v_s public.settings%ROWTYPE;
+  v_from date;
+  v_to date;
+  v_days integer;
+  v_kind text;
+  v_reason text;
+  v_date_label text;
+  v_office_html text;
+  v_now_hhmm text;
+  v_all_staff boolean;
+  v_d date;
+  v_u record;
+  v_users_count integer := 0;
+  v_notified_count integer := 0;
+BEGIN
+  v_admin := public.require_session_user(p_session_token, true);
+  SELECT * INTO v_s FROM public.settings WHERE id = 1;
+  v_now_hhmm := to_char(now() AT TIME ZONE coalesce(nullif(v_s.timezone, ''), 'Asia/Tashkent'), 'HH24:MI');
+
+  IF p_from_date IS NULL THEN RAISE EXCEPTION 'Dam olish sanasini tanlang.'; END IF;
+  v_from := p_from_date;
+  v_to := coalesce(p_to_date, p_from_date);
+  IF v_to < v_from THEN RAISE EXCEPTION 'Tugash sanasi boshlanish sanasidan oldin bo''lishi mumkin emas.'; END IF;
+
+  v_days := (v_to - v_from) + 1;
+  IF v_days > 31 THEN RAISE EXCEPTION 'Bir martada ko''pi bilan 31 kungacha e''lon qilish mumkin.'; END IF;
+
+  v_d := v_from;
+  WHILE v_d <= v_to LOOP
+    PERFORM public.assert_date_unlocked(v_d);
+    v_d := v_d + 1;
+  END LOOP;
+
+  v_kind := CASE WHEN trim(coalesce(p_leave_kind, '')) = 'Ruxsatli' THEN 'Ruxsatli' ELSE 'Dam olish' END;
+  v_reason := coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Ma''muriyat tomonidan belgilangan dam olish kuni');
+  v_all_staff := (p_user_ids IS NULL OR coalesce(cardinality(p_user_ids), 0) = 0);
+  v_office_html := public.escape_tg_html(coalesce(nullif(v_s.office_name, ''), 'Ishxona'));
+
+  v_date_label := CASE
+    WHEN v_from = v_to THEN to_char(v_from, 'DD.MM.YYYY')
+    ELSE to_char(v_from, 'DD.MM.YYYY') || ' – ' || to_char(v_to, 'DD.MM.YYYY') || ' (' || v_days::text || ' kun)'
+  END;
+
+  FOR v_u IN
+    SELECT u.id, u.full_name, u.telegram_id
+    FROM public.users u
+    WHERE u.is_active = true AND u.employment_status = 'active' AND u.is_approved = true
+      AND ((v_all_staff AND (v_s.reminder_include_admins OR u.role = 'employee')) OR (NOT v_all_staff AND u.id = ANY(p_user_ids)))
+  LOOP
+    v_users_count := v_users_count + 1;
+    v_d := v_from;
+    WHILE v_d <= v_to LOOP
+      INSERT INTO public.day_off_requests (
+        user_id, work_date, leave_kind, source, reason, status, admin_note, decided_by, decided_at, updated_at
+      )
+      VALUES (v_u.id, v_d, v_kind, 'admin_assigned', v_reason, 'approved', '', v_admin.id, now(), now())
+      ON CONFLICT (user_id, work_date) DO UPDATE SET
+        leave_kind = EXCLUDED.leave_kind,
+        source = 'admin_assigned',
+        reason = EXCLUDED.reason,
+        status = 'approved',
+        decided_by = v_admin.id,
+        decided_at = now(),
+        updated_at = now();
+
+      PERFORM public.apply_day_off_to_attendance(v_u.id, v_d, v_kind, v_reason);
+      v_d := v_d + 1;
+    END LOOP;
+
+    IF v_u.telegram_id IS NOT NULL THEN
+      IF public.enqueue_telegram_message(
+        v_u.id, v_u.telegram_id, v_from, 'day_off_notify', v_now_hhmm,
+        format(
+          E'🏖 <b>%s kuni e''loni!</b>\n\nAssalomu alaykum, <b>%s</b>!\n🏢 <b>%s</b> ma''muriyati xabarnomasi:\n\n📅 Sana: <b>%s</b>\n🏷 Holat: <b>%s</b>\n💬 Izoh: <i>%s</i>\n\nDavomat jurnalida avtomatik <b>«%s»</b> belgilandi va shu kuni keldi-ketdi eslatmalari yuborilmaydi. Maroqli dam oling! 🌟',
+          public.escape_tg_html(v_kind), public.escape_tg_html(v_u.full_name), v_office_html,
+          public.escape_tg_html(v_date_label), public.escape_tg_html(v_kind),
+          public.escape_tg_html(v_reason), public.escape_tg_html(v_kind)
+        ),
+        '📲 Davomat jadvalini ko''rish', v_s.webapp_url
+      ) IS NOT NULL THEN
+        v_notified_count := v_notified_count + 1;
+      END IF;
+    END IF;
+  END LOOP;
+
+  PERFORM public.write_audit_log(
+    v_admin.id, v_admin.full_name, NULL, 'day_off_requests', v_from::text, 'ANNOUNCE_DAY_OFF',
+    NULL, jsonb_build_object('from_date', v_from, 'to_date', v_to, 'leave_kind', v_kind, 'users_count', v_users_count, 'notified_count', v_notified_count),
+    format('%s e''lon qilindi (%s, %s xodim): %s', v_kind, v_date_label, v_users_count, v_reason)
+  );
+
+  RETURN jsonb_build_object('ok', true, 'users_count', v_users_count, 'days_count', v_days, 'notified_count', v_notified_count);
+END;
+$$;
+
+-- ============================================================================
 -- 7. RUXSATLAR (Grants — faqat ruxsat etilgan RPC funksiyalar) VA PG_CRON
 -- ============================================================================
 
@@ -4710,7 +5140,8 @@ REVOKE ALL ON FUNCTION
   public.reconcile_telegram_reminder_statuses(),
   public.enqueue_telegram_message(uuid, bigint, date, text, text, text, text, text),
   public.dispatch_scheduled_telegram_reminders(),
-  public.register_telegram_bot_webhook()
+  public.register_telegram_bot_webhook(),
+  public.apply_day_off_to_attendance(uuid, date, text, text)
 FROM PUBLIC, anon, authenticated;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
@@ -4751,7 +5182,11 @@ GRANT EXECUTE ON FUNCTION
   public.rpc_admin_delete_adjustment(text, uuid, text),
   public.rpc_admin_set_period_status(text, text, text, text, jsonb),
   public.rpc_admin_test_telegram_reminder(text, text),
-  public.rpc_telegram_bot_webhook(text, jsonb)
+  public.rpc_telegram_bot_webhook(text, jsonb),
+  public.rpc_employee_request_day_off(text, date, date, text, text),
+  public.rpc_employee_cancel_day_off(text, uuid),
+  public.rpc_admin_resolve_day_off(text, uuid, text, text),
+  public.rpc_admin_announce_day_off(text, date, date, uuid[], text, text)
 TO anon, authenticated;
 
 SELECT cron.schedule(

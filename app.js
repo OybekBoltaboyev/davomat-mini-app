@@ -97,6 +97,7 @@
     payrollAdjustments: [],
     payPeriods: [],
     auditLogs: [],
+    dayOffRequests: /** @type {any[]} */ ([]),
     settings: { ...DEFAULT_SETTINGS },
 
     loadedFromDate: '',
@@ -117,6 +118,7 @@
     empPeriodMode: 'current_month', // 'current_month' | 'prev_month' | 'custom'
     empFromDate: '',
     empToDate: '',
+    empDayOffPreset: 'tomorrow',
 
     reportRange: 'current_month', // 'current_month' | 'prev_month' | 'week' | 'custom'
     reportView: 'card',
@@ -879,6 +881,35 @@
           p_session_token: token,
           p_target: target,
         }),
+      requestDayOff: (token, p) =>
+        callRpc('rpc_employee_request_day_off', {
+          p_session_token: token,
+          p_from_date: p.fromDate,
+          p_to_date: p.toDate || p.fromDate,
+          p_leave_kind: p.leaveKind || 'Dam olish',
+          p_reason: p.reason || '',
+        }),
+      cancelDayOff: (token, requestId) =>
+        callRpc('rpc_employee_cancel_day_off', {
+          p_session_token: token,
+          p_request_id: requestId,
+        }),
+      resolveDayOff: (token, requestId, decision, adminNote = '') =>
+        callRpc('rpc_admin_resolve_day_off', {
+          p_session_token: token,
+          p_request_id: requestId,
+          p_decision: decision,
+          p_admin_note: adminNote,
+        }),
+      announceDayOff: (token, p) =>
+        callRpc('rpc_admin_announce_day_off', {
+          p_session_token: token,
+          p_from_date: p.fromDate,
+          p_to_date: p.toDate || p.fromDate,
+          p_user_ids: Array.isArray(p.userIds) && p.userIds.length ? p.userIds : null,
+          p_leave_kind: p.leaveKind || 'Dam olish',
+          p_reason: p.reason || '',
+        }),
     };
   }
 
@@ -1111,6 +1142,9 @@
           payroll_adjustments: isEmp ? db.payrollAdjustments.filter((a) => a.user_id === me.id) : db.payrollAdjustments,
           pay_periods: db.payPeriods || [],
           audit_logs: db.auditLogs || [],
+          day_off_requests: isEmp
+            ? (db.dayOffRequests || []).filter((d) => d.user_id === me.id)
+            : db.dayOffRequests || [],
         };
       },
       uploadSelfie: async (_blob, _date, dataUrl) => dataUrl,
@@ -1240,6 +1274,125 @@
         addDemoAudit(db, 'MANUAL_REMINDER', 'telegram_reminders', target, null, `Demo eslatma (${target})`);
         saveDemoDb(db);
         return { ok: true, target, queued_count: 1 };
+      },
+      requestDayOff: async (_t, p) => {
+        const db = loadOrInitDemoDb();
+        db.dayOffRequests = db.dayOffRequests || [];
+        const me = state.demoRole === 'employee' ? db.users[1] : db.users[0];
+        const fromD = p.fromDate;
+        const toD = p.toDate || p.fromDate;
+        let cur = fromD;
+        let cnt = 0;
+        while (cur <= toD && cnt < 14) {
+          assertDemoUnlocked(db, cur);
+          db.dayOffRequests = db.dayOffRequests.filter((x) => !(x.user_id === me.id && x.work_date === cur));
+          db.dayOffRequests.unshift({
+            id: genUuid(),
+            user_id: me.id,
+            full_name: me.full_name,
+            position_title: me.position_title || 'Xodim',
+            work_date: cur,
+            leave_kind: p.leaveKind || 'Dam olish',
+            source: 'employee_request',
+            reason: p.reason || '',
+            status: 'pending',
+            admin_note: '',
+            decided_by_name: '',
+            created_at: new Date().toISOString(),
+          });
+          cur = shiftDateISO(cur, 1);
+          cnt += 1;
+        }
+        saveDemoDb(db);
+        return { ok: true, days_count: cnt, admins_notified: 1 };
+      },
+      cancelDayOff: async (_t, requestId) => {
+        const db = loadOrInitDemoDb();
+        db.dayOffRequests = (db.dayOffRequests || []).filter((x) => x.id !== requestId);
+        saveDemoDb(db);
+        return { ok: true };
+      },
+      resolveDayOff: async (_t, requestId, decision, adminNote = '') => {
+        const db = loadOrInitDemoDb();
+        db.dayOffRequests = db.dayOffRequests || [];
+        const req = db.dayOffRequests.find((x) => x.id === requestId);
+        if (!req) throw new Error('So\'rov topilmadi.');
+        assertDemoUnlocked(db, req.work_date);
+        req.status = decision;
+        req.admin_note = adminNote || '';
+        req.decided_by_name = 'Otabek';
+        req.decided_at = new Date().toISOString();
+        if (decision === 'approved') {
+          let row = db.logs.find((l) => l.user_id === req.user_id && l.work_date === req.work_date);
+          if (!row || !row.arrival_time) {
+            if (!row) {
+              row = { id: genUuid(), user_id: req.user_id, work_date: req.work_date };
+              db.logs.unshift(row);
+            }
+            Object.assign(row, {
+              status: req.leave_kind || 'Dam olish',
+              arrival_time: '',
+              departure_time: '',
+              verification_status: 'admin_entry',
+              note: `${req.leave_kind}: ${req.reason}`,
+            });
+          }
+        }
+        addDemoAudit(db, decision.toUpperCase(), 'day_off_requests', req.id, req.user_id, `${req.leave_kind} (${req.work_date}): ${decision}`);
+        saveDemoDb(db);
+        return { ok: true, request: req };
+      },
+      announceDayOff: async (_t, p) => {
+        const db = loadOrInitDemoDb();
+        db.dayOffRequests = db.dayOffRequests || [];
+        const fromD = p.fromDate;
+        const toD = p.toDate || p.fromDate;
+        const kind = p.leaveKind || 'Dam olish';
+        const reason = p.reason || 'Ma\'muriyat tomonidan belgilangan dam olish kuni';
+        const targets = Array.isArray(p.userIds) && p.userIds.length
+          ? db.users.filter((u) => p.userIds.includes(u.id))
+          : db.users.filter((u) => u.is_active && u.employment_status === 'active' && u.role === 'employee');
+        let daysCnt = 0;
+        let cur = fromD;
+        while (cur <= toD && daysCnt < 31) {
+          assertDemoUnlocked(db, cur);
+          for (const u of targets) {
+            db.dayOffRequests = db.dayOffRequests.filter((x) => !(x.user_id === u.id && x.work_date === cur));
+            db.dayOffRequests.unshift({
+              id: genUuid(),
+              user_id: u.id,
+              full_name: u.full_name,
+              position_title: u.position_title || 'Xodim',
+              work_date: cur,
+              leave_kind: kind,
+              source: 'admin_assigned',
+              reason,
+              status: 'approved',
+              admin_note: '',
+              decided_by_name: 'Otabek',
+              created_at: new Date().toISOString(),
+            });
+            let row = db.logs.find((l) => l.user_id === u.id && l.work_date === cur);
+            if (!row || !row.arrival_time) {
+              if (!row) {
+                row = { id: genUuid(), user_id: u.id, work_date: cur };
+                db.logs.unshift(row);
+              }
+              Object.assign(row, {
+                status: kind,
+                arrival_time: '',
+                departure_time: '',
+                verification_status: 'admin_entry',
+                note: reason,
+              });
+            }
+          }
+          cur = shiftDateISO(cur, 1);
+          daysCnt += 1;
+        }
+        addDemoAudit(db, 'ANNOUNCE_DAY_OFF', 'day_off_requests', fromD, null, `${kind} e'lon qilindi (${targets.length} xodim)`);
+        saveDemoDb(db);
+        return { ok: true, users_count: targets.length, days_count: daysCnt, notified_count: targets.length };
       },
       saveUser: async (_t, p) => {
         const db = loadOrInitDemoDb();
@@ -1895,6 +2048,7 @@
     state.payrollAdjustments = Array.isArray(res.payroll_adjustments) ? res.payroll_adjustments : [];
     state.payPeriods = Array.isArray(res.pay_periods) ? res.pay_periods : [];
     state.auditLogs = Array.isArray(res.audit_logs) ? res.audit_logs : [];
+    state.dayOffRequests = Array.isArray(res.day_off_requests) ? res.day_off_requests : [];
     state.settings = { ...DEFAULT_SETTINGS, ...(res.settings || {}) };
     state.botTokenConfigured = Boolean(res.bot_token_configured);
     state.botUsername = String(res.bot_username || 'Qrupni_davomat_bot').replace(/^@/, '');
@@ -2091,8 +2245,84 @@
 
     renderEmployeeMidShiftExitBox(todayLog, todayExits);
     renderEmployeeTodayCard(todayLog, todayExits);
+    renderEmployeeDayOffCard();
     renderEmployeePayrollTab();
     renderEmployeeHrInfoTab();
+  }
+
+  function renderEmployeeDayOffCard() {
+    const me = state.me;
+    if (!me) return;
+
+    const today = state.serverDate || formatTzParts(new Date(), 'Asia/Tashkent').date;
+    const tomorrow = shiftDateISO(today, 1);
+
+    if (!$('empDayOffFromInput').value) {
+      $('empDayOffFromInput').value = state.empDayOffPreset === 'today' ? today : tomorrow;
+    }
+    if (!$('empDayOffToInput').value) {
+      $('empDayOffToInput').value = $('empDayOffFromInput').value;
+    }
+    $('empDayOffToGroup').hidden = state.empDayOffPreset !== 'range';
+
+    const myRequests = (state.dayOffRequests || []).filter((d) => d.user_id === me.id);
+    const pendingCnt = myRequests.filter((d) => d.status === 'pending').length;
+    const upcomingApproved = myRequests.filter((d) => d.status === 'approved' && d.work_date >= today).length;
+
+    const badge = $('empDayOffStatusBadge');
+    if (pendingCnt > 0) {
+      badge.textContent = `${pendingCnt} ta kutmoqda`;
+      badge.className = 'badge badge-amber';
+    } else if (upcomingApproved > 0) {
+      badge.textContent = `${upcomingApproved} ta tasdiqlangan`;
+      badge.className = 'badge badge-green';
+    } else {
+      badge.textContent = `@${state.botUsername || 'Qrupni_davomat_bot'}`;
+      badge.className = 'badge badge-neutral';
+    }
+
+    const listEl = $('empDayOffList');
+    if (!myRequests.length) {
+      listEl.hidden = true;
+      listEl.innerHTML = '';
+      return;
+    }
+
+    listEl.hidden = false;
+    listEl.innerHTML =
+      `<div class="field-label">Mening dam olish / ruxsat kunlarim</div>` +
+      myRequests
+        .slice(0, 10)
+        .map((item) => {
+          const stBadge =
+            item.status === 'approved'
+              ? `<span class="badge badge-green badge-xs">${item.source === 'admin_assigned' ? 'Ma\'muriyat e\'loni' : 'Tasdiqlandi'}</span>`
+              : item.status === 'rejected'
+              ? '<span class="badge badge-red badge-xs">Rad etildi</span>'
+              : '<span class="badge badge-amber badge-xs">Tasdiq kutmoqda</span>';
+          const cancelBtn =
+            item.status === 'pending'
+              ? `<button type="button" class="btn btn-danger-soft btn-xs" data-cancel-dayoff="${escapeHtml(item.id)}">Bekor qilish</button>`
+              : '';
+          const adminNoteHtml = item.admin_note
+            ? `<div class="dayoff-row-sub"><strong>Admin izohi:</strong> ${escapeHtml(item.admin_note)}</div>`
+            : '';
+          return `
+            <div class="dayoff-row">
+              <div class="dayoff-row-head">
+                <div>
+                  <strong class="tabular">${escapeHtml(formatDateShortUz(item.work_date))}</strong>
+                  <span class="badge badge-neutral badge-xs">${escapeHtml(item.leave_kind || 'Dam olish')}</span>
+                  ${stBadge}
+                </div>
+                ${cancelBtn}
+              </div>
+              ${item.reason ? `<div class="dayoff-row-sub">${escapeHtml(item.reason)}</div>` : ''}
+              ${adminNoteHtml}
+            </div>
+          `;
+        })
+        .join('');
   }
 
   function renderEmployeeMidShiftExitBox(todayLog, todayExits) {
@@ -3136,14 +3366,86 @@
       (l) => l.work_date === todayDate && l.verification_status === 'pending' && (l.check_in_selfie_url || l.check_out_selfie_url)
     ).length;
     const pendingExits = state.shiftExits.filter((e) => e.work_date === todayDate && e.status === 'pending').length;
-    const totalDailyAttn = pendingSelfies + pendingExits;
+    const pendingDayOffs = (state.dayOffRequests || []).filter((d) => d.status === 'pending').length;
+    const totalDailyAttn = pendingSelfies + pendingExits + pendingDayOffs;
     const dailyBadge = $('navDailyPendingBadge');
     dailyBadge.hidden = totalDailyAttn === 0;
     dailyBadge.textContent = String(totalDailyAttn);
   }
 
+  function renderAdminDayOffPendingCard() {
+    const pending = (state.dayOffRequests || []).filter((d) => d.status === 'pending');
+    const card = $('adminDayOffPendingCard');
+    if (!pending.length) {
+      card.hidden = true;
+      $('adminDayOffPendingList').innerHTML = '';
+      return;
+    }
+
+    card.hidden = false;
+    $('adminDayOffPendingBadge').textContent = String(pending.length);
+    $('adminDayOffPendingList').innerHTML = pending
+      .map(
+        (req) => `
+          <article class="item-card">
+            <div class="item-head">
+              <div>
+                <div class="item-title">${escapeHtml(req.full_name || 'Xodim')} <span class="badge badge-blue badge-xs">${escapeHtml(req.leave_kind || 'Dam olish')}</span></div>
+                <div class="item-sub tabular">📅 ${escapeHtml(formatDateShortUz(req.work_date))} • ${escapeHtml(req.position_title || 'Xodim')}</div>
+              </div>
+              <span class="badge badge-amber badge-xs">Kutmoqda</span>
+            </div>
+            <div class="dayoff-row-sub mb-xs">${escapeHtml(req.reason || 'Sabab ko\'rsatilmagan')}</div>
+            <div style="display:flex; gap:6px; justify-content:flex-end;">
+              <button type="button" class="btn btn-danger-soft btn-xs" data-reject-dayoff="${escapeHtml(req.id)}">Rad etish</button>
+              <button type="button" class="btn btn-primary btn-xs" data-approve-dayoff="${escapeHtml(req.id)}">✅ Tasdiqlash</button>
+            </div>
+          </article>
+        `
+      )
+      .join('');
+  }
+
+  function nextSundayISO(baseIso) {
+    const [y, m, d] = String(baseIso).split('-').map(Number);
+    const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+    const dow = dt.getUTCDay(); // 0 = Sunday
+    const diff = dow === 0 ? 7 : 7 - dow;
+    return shiftDateISO(baseIso, diff);
+  }
+
+  function openDayOffAnnounceModal() {
+    const today = state.serverDate || formatTzParts(new Date(), 'Asia/Tashkent').date;
+    const tomorrow = shiftDateISO(today, 1);
+    $('announceFromDateInput').value = tomorrow;
+    $('announceToDateInput').value = tomorrow;
+    $('announceKindSelect').value = 'Dam olish';
+    $('announceTargetModeSelect').value = 'all';
+    $('announceUsersWrap').hidden = true;
+    $('announceReasonInput').value = '';
+
+    document.querySelectorAll('#announcePresetChips [data-announce-preset]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.announcePreset === 'tomorrow');
+    });
+
+    const activeUsers = state.users.filter((u) => u.is_active && u.employment_status === 'active' && u.is_approved);
+    $('announceUsersList').innerHTML = activeUsers
+      .map(
+        (u) => `
+          <label class="user-check-item">
+            <input type="checkbox" value="${escapeHtml(u.id)}" data-announce-user="${escapeHtml(u.id)}" ${u.role === 'employee' ? 'checked' : ''}>
+            <span>${escapeHtml(u.full_name)}</span>
+          </label>
+        `
+      )
+      .join('');
+
+    openModal('dayOffAnnounceModal');
+  }
+
   // 9A. Kunlik Jonli Nazorat
   function renderAdminDaily() {
+    renderAdminDayOffPendingCard();
     const date = state.dailyDate || state.serverDate;
     $('dailyDateInput').value = date;
     $('dailyDateHuman').textContent = formatDateHumanUz(date);
@@ -5563,6 +5865,170 @@
     $('sendOpenCheckoutBtn').addEventListener('click', () =>
       triggerManualReminder('open_checkout', $('sendOpenCheckoutBtn'))
     );
+
+    // Employee Day-Off Request Controls
+    $('empDayOffPresetChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-emp-dayoff-preset]');
+      if (!btn) return;
+      const preset = btn.dataset.empDayOffPreset;
+      state.empDayOffPreset = preset;
+      document.querySelectorAll('#empDayOffPresetChips .chip-btn').forEach((b) => {
+        b.classList.toggle('is-active', b === btn);
+      });
+      const today = state.serverDate || formatTzParts(new Date(), 'Asia/Tashkent').date;
+      const tomorrow = shiftDateISO(today, 1);
+      if (preset === 'today') {
+        $('empDayOffFromInput').value = today;
+        $('empDayOffToInput').value = today;
+      } else if (preset === 'tomorrow') {
+        $('empDayOffFromInput').value = tomorrow;
+        $('empDayOffToInput').value = tomorrow;
+      } else if (preset === 'range') {
+        const base = $('empDayOffFromInput').value || tomorrow;
+        $('empDayOffFromInput').value = base;
+        $('empDayOffToInput').value = shiftDateISO(base, 1);
+      }
+      $('empDayOffToGroup').hidden = preset !== 'range';
+    });
+
+    $('empDayOffForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fromDate = $('empDayOffFromInput').value;
+      const toDate = state.empDayOffPreset === 'range' ? $('empDayOffToInput').value || fromDate : fromDate;
+      const leaveKind = $('empDayOffKindSelect').value || 'Dam olish';
+      const reason = $('empDayOffReasonInput').value.trim();
+
+      if (!fromDate) {
+        showToast('Sanani tanlang', 'error');
+        return;
+      }
+      if (reason.length < 2) {
+        $('empDayOffReasonInput').focus();
+        showToast('Sababni qisqacha kiriting', 'error');
+        return;
+      }
+
+      const btn = $('empDayOffSubmitBtn');
+      btn.disabled = true;
+      try {
+        await state.adapter.requestDayOff(state.sessionToken, {
+          fromDate,
+          toDate,
+          leaveKind,
+          reason,
+        });
+        $('empDayOffReasonInput').value = '';
+        await refreshWorkspaceData();
+        showToast('So\'rovingiz adminga va botga yuborildi!', 'success');
+      } catch (err) {
+        showToast(err.message || 'Yuborishda xatolik', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('empDayOffList').addEventListener('click', async (e) => {
+      const cancelBtn = e.target.closest('[data-cancel-dayoff]');
+      if (!cancelBtn) return;
+      const reqId = cancelBtn.dataset.cancelDayoff;
+      cancelBtn.disabled = true;
+      try {
+        await state.adapter.cancelDayOff(state.sessionToken, reqId);
+        await refreshWorkspaceData();
+        showToast('So\'rov bekor qilindi', 'info');
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      } finally {
+        cancelBtn.disabled = false;
+      }
+    });
+
+    // Admin Day-Off Announcement & Approval Controls
+    $('openDayOffAnnounceModalBtn').addEventListener('click', openDayOffAnnounceModal);
+    $('settingsAnnounceDayOffBtn').addEventListener('click', openDayOffAnnounceModal);
+
+    $('adminDayOffPendingList').addEventListener('click', async (e) => {
+      const appBtn = e.target.closest('[data-approve-dayoff]');
+      const rejBtn = e.target.closest('[data-reject-dayoff]');
+      if (!appBtn && !rejBtn) return;
+      const reqId = appBtn ? appBtn.dataset.approveDayoff : rejBtn.dataset.rejectDayoff;
+      const decision = appBtn ? 'approved' : 'rejected';
+      const note = decision === 'rejected' ? window.prompt('Rad etish sababi (ixtiyoriy):', '') || '' : '';
+      const targetBtn = appBtn || rejBtn;
+      targetBtn.disabled = true;
+      try {
+        await state.adapter.resolveDayOff(state.sessionToken, reqId, decision, note);
+        await refreshWorkspaceData();
+        showToast(
+          decision === 'approved'
+            ? 'Tasdiqlandi! Jurnalda belgilandi va bot xodimga xabar yubordi.'
+            : 'So\'rov rad etildi va bot xodimga xabar yubordi.',
+          decision === 'approved' ? 'success' : 'info'
+        );
+      } catch (err) {
+        showToast(err.message || 'Xatolik', 'error');
+      } finally {
+        targetBtn.disabled = false;
+      }
+    });
+
+    $('announcePresetChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-announce-preset]');
+      if (!btn) return;
+      const preset = btn.dataset.announcePreset;
+      document.querySelectorAll('#announcePresetChips .chip-btn').forEach((b) => {
+        b.classList.toggle('is-active', b === btn);
+      });
+      const today = state.serverDate || formatTzParts(new Date(), 'Asia/Tashkent').date;
+      const target =
+        preset === 'today' ? today : preset === 'sunday' ? nextSundayISO(today) : shiftDateISO(today, 1);
+      $('announceFromDateInput').value = target;
+      $('announceToDateInput').value = target;
+    });
+
+    $('announceTargetModeSelect').addEventListener('change', (e) => {
+      $('announceUsersWrap').hidden = e.target.value !== 'selected';
+    });
+
+    $('dayOffAnnounceForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fromDate = $('announceFromDateInput').value;
+      const toDate = $('announceToDateInput').value || fromDate;
+      const leaveKind = $('announceKindSelect').value || 'Dam olish';
+      const targetMode = $('announceTargetModeSelect').value;
+      const reason = $('announceReasonInput').value.trim();
+
+      let userIds = null;
+      if (targetMode === 'selected') {
+        userIds = [...document.querySelectorAll('#announceUsersList input[data-announce-user]:checked')].map(
+          (el) => el.value
+        );
+        if (!userIds.length) {
+          showToast('Kamida bitta xodimni tanlang', 'error');
+          return;
+        }
+      }
+
+      const btn = $('announceDayOffSubmitBtn');
+      btn.disabled = true;
+      try {
+        const res = await state.adapter.announceDayOff(state.sessionToken, {
+          fromDate,
+          toDate,
+          userIds,
+          leaveKind,
+          reason,
+        });
+        closeModal('dayOffAnnounceModal');
+        await refreshWorkspaceData();
+        const cnt = res && typeof res.users_count === 'number' ? res.users_count : 0;
+        showToast(`${cnt} ta xodimga dam olish kuni belgilandi va botdan xabar yuborildi!`, 'success');
+      } catch (err) {
+        showToast(err.message || 'E\'lon qilishda xatolik', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     $('saveDefaultPayrollSettingsBtn').addEventListener('click', async () => {
       try {

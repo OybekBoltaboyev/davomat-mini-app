@@ -56,8 +56,8 @@
         return false;
       }
 
-      // Global jadvallar (users, settings, periods) har doim dolzarb
-      if (topic === 'users' || topic === 'settings' || topic === 'periods') {
+      // Global va kelajak sanalarga tegishli jadvallar (users, settings, periods, day_off_requests) har doim dolzarb
+      if (topic === 'users' || topic === 'settings' || topic === 'periods' || topic === 'day_off_requests') {
         return true;
       }
 

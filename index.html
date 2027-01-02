@@ -562,6 +562,52 @@
           </div>
 
           <div class="card" id="empTodayResultCard"></div>
+
+          <!-- Xodim dam olish yoki ruxsat kunini oldindan xabar qilish kartasi -->
+          <div class="card" id="empDayOffCard">
+            <div class="flex-between mb-xs">
+              <h3 class="section-title">🏖 Dam olish / ruxsat kunini xabar qilish</h3>
+              <span class="badge badge-neutral" id="empDayOffStatusBadge">Bot ulangan</span>
+            </div>
+            <p class="section-desc mb-sm">
+              Dam oladigan yoki ishga kelolmaydigan kuningizni oldindan yuboring — bot administratorlarga darhol xabar beradi, tasdiqlangach shu kuni sizga eslatma bormaydi.
+            </p>
+
+            <form id="empDayOffForm" autocomplete="off">
+              <div class="chip-scroll mb-xs" id="empDayOffPresetChips">
+                <button type="button" class="chip-btn is-active" data-emp-dayoff-preset="tomorrow">Ertaga</button>
+                <button type="button" class="chip-btn" data-emp-dayoff-preset="today">Bugun</button>
+                <button type="button" class="chip-btn" data-emp-dayoff-preset="range">Bir necha kun</button>
+              </div>
+
+              <div class="grid-2">
+                <div class="field-group mb-xs">
+                  <label for="empDayOffFromInput" class="field-label">Sanadan</label>
+                  <input type="date" id="empDayOffFromInput" class="form-input tabular" required>
+                </div>
+                <div class="field-group mb-xs" id="empDayOffToGroup" hidden>
+                  <label for="empDayOffToInput" class="field-label">Sanagacha</label>
+                  <input type="date" id="empDayOffToInput" class="form-input tabular">
+                </div>
+                <div class="field-group mb-xs">
+                  <label for="empDayOffKindSelect" class="field-label">Turi</label>
+                  <select id="empDayOffKindSelect" class="form-select">
+                    <option value="Dam olish">Dam olish kuni</option>
+                    <option value="Ruxsatli">Ruxsatli (sababli)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group mb-sm">
+                <label for="empDayOffReasonInput" class="field-label">Sabab / izoh</label>
+                <input type="text" id="empDayOffReasonInput" class="form-input" placeholder="Masalan: Navbatdagi dam olish, oilaviy ish, shifokor ko'rigi..." maxlength="180" required>
+              </div>
+
+              <button type="submit" class="btn btn-primary btn-block" id="empDayOffSubmitBtn">📨 Adminga xabar yuborish</button>
+            </form>
+
+            <div class="dayoff-list mt-sm" id="empDayOffList" hidden></div>
+          </div>
         </section>
 
         <!-- 1B. Xodimning shaffof ish haqi hisob-kitobi va kunlik smena jadvali -->
@@ -678,11 +724,21 @@
 
             <div class="toolbar-wrap">
               <button type="button" class="btn btn-primary btn-sm" id="openBatchModalBtn">Jamoaviy belgilash</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="openDayOffAnnounceModalBtn">🏖 Dam olish e'lon qilish</button>
               <button type="button" class="btn btn-secondary btn-sm" id="dailyAddRewardBtn">+ Vazifa mukofoti</button>
               <button type="button" class="btn btn-secondary btn-sm" id="dailyAddAdjBtn">+ Bonus / Jarima</button>
               <button type="button" class="btn btn-secondary btn-sm" id="dailyCopySummaryBtn">Kunlik hisobot nusxasi</button>
               <button type="button" class="btn btn-soft btn-sm" id="dailyMarkAbsentBtn">Qolganlar → Sababsiz</button>
             </div>
+          </div>
+
+          <div class="card" id="adminDayOffPendingCard" hidden>
+            <div class="flex-between mb-xs">
+              <h3 class="section-title">🗓 Xodimlardan dam olish / ruxsat so'rovlari</h3>
+              <span class="badge badge-amber" id="adminDayOffPendingBadge">0</span>
+            </div>
+            <p class="section-desc mb-sm">Tasdiqlasangiz davomatda avtomatik «Dam olish» / «Ruxsatli» belgilanadi va bot xodimga javob yuboradi.</p>
+            <div class="stack-list" id="adminDayOffPendingList"></div>
           </div>
 
           <div class="kpi-grid" id="dailyKpiGrid"></div>
@@ -1019,6 +1075,7 @@
               <button type="button" class="btn btn-secondary btn-xs" id="testSelfReminderBtn">🧪 O'zimga sinov xabar</button>
               <button type="button" class="btn btn-soft btn-xs" id="sendMissingCheckinBtn">📢 Kelmaganlarga eslatish</button>
               <button type="button" class="btn btn-soft btn-xs" id="sendOpenCheckoutBtn">📢 Smenasi ochiqlarga eslatish</button>
+              <button type="button" class="btn btn-soft btn-xs" id="settingsAnnounceDayOffBtn">🏖 Dam olish e'lon qilish</button>
             </div>
 
             <div class="reminder-logs-box mt-sm" id="reminderRecentLogsWrap" hidden></div>
@@ -1861,6 +1918,73 @@
         <button type="button" class="btn btn-secondary" data-close-modal="timePickerModal">Bekor</button>
         <button type="button" class="btn btn-primary" id="timePickerApplyBtn">Tanlash</button>
       </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- MODAL 11: ADMIN — XODIMLARGA DAM OLISH KUNINI E'LON QILISH           -->
+  <!-- ==================================================================== -->
+  <div class="modal-backdrop" id="dayOffAnnounceModal" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="dayOffAnnounceTitle">
+      <div class="modal-header">
+        <h3 class="modal-title" id="dayOffAnnounceTitle">🏖 Dam olish kunini e'lon qilish</h3>
+        <button type="button" class="icon-btn" data-close-modal="dayOffAnnounceModal" aria-label="Yopish">✕</button>
+      </div>
+      <form id="dayOffAnnounceForm" autocomplete="off">
+        <div class="modal-body">
+          <div class="chip-scroll mb-xs" id="announcePresetChips">
+            <button type="button" class="chip-btn is-active" data-announce-preset="tomorrow">Ertaga</button>
+            <button type="button" class="chip-btn" data-announce-preset="today">Bugun</button>
+            <button type="button" class="chip-btn" data-announce-preset="sunday">Keyingi Yakshanba</button>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="announceFromDateInput" class="field-label">Sanadan</label>
+              <input type="date" id="announceFromDateInput" class="form-input tabular" required>
+            </div>
+            <div class="field-group">
+              <label for="announceToDateInput" class="field-label">Sanagacha</label>
+              <input type="date" id="announceToDateInput" class="form-input tabular" required>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label for="announceKindSelect" class="field-label">Jurnal holati</label>
+              <select id="announceKindSelect" class="form-select">
+                <option value="Dam olish">Dam olish kuni</option>
+                <option value="Ruxsatli">Ruxsatli (ma'muriyat)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="announceTargetModeSelect" class="field-label">Kimga yuborilsin?</label>
+              <select id="announceTargetModeSelect" class="form-select">
+                <option value="all">Barcha faol xodimlarga</option>
+                <option value="selected">Tanlangan xodimlarga</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-group" id="announceUsersWrap" hidden>
+            <span class="field-label">Xodimlarni tanlang</span>
+            <div class="user-check-grid" id="announceUsersList"></div>
+          </div>
+
+          <div class="field-group mb-xs">
+            <label for="announceReasonInput" class="field-label">Xabarnoma matni / sabab</label>
+            <input type="text" id="announceReasonInput" class="form-input" placeholder="Masalan: Umumiy dam olish kuni / Bayram munosabati bilan..." maxlength="200">
+          </div>
+
+          <p class="field-hint mb-0">
+            Davomat jurnalida tanlangan kun(lar) uchun avtomatik <strong>«Dam olish»</strong> belgilanadi (kelish eslatmasi bormaydi) va bot xodimlarga shaxsiy xabar yuboradi.
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="dayOffAnnounceModal">Bekor qilish</button>
+          <button type="submit" class="btn btn-primary" id="announceDayOffSubmitBtn">📢 Bot orqali e'lon qilish</button>
+        </div>
+      </form>
     </div>
   </div>
 
